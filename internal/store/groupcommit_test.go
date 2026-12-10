@@ -30,7 +30,7 @@ func TestGroupCommitBatchesConcurrentWrites(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < perWriter; i++ {
 				k := fmt.Sprintf("w%d-%d", w, i)
-				if err := s.Set(k, []byte(k)); err != nil {
+				if err := s.Set(k, []byte(k), SetOptions{}); err != nil {
 					t.Error(err)
 					return
 				}
@@ -66,14 +66,14 @@ func TestGroupCommitKeepsOrder(t *testing.T) {
 	defer s.Close()
 
 	for i := 0; i < 100; i++ {
-		if err := s.Set("k", []byte(fmt.Sprint(i))); err != nil {
+		if err := s.Set("k", []byte(fmt.Sprint(i)), SetOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if n, err := s.Delete("k"); err != nil || n != 1 {
 		t.Fatalf("Delete = %d, %v", n, err)
 	}
-	if err := s.Set("k", []byte("last")); err != nil {
+	if err := s.Set("k", []byte("last"), SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	v, _, _ := s.Get("k")
@@ -96,7 +96,7 @@ func TestCloseKeepsAcknowledgedWrites(t *testing.T) {
 			defer wg.Done()
 			for i := 0; ; i++ {
 				k := fmt.Sprintf("w%d-%d", w, i)
-				err := s.Set(k, []byte("v"))
+				err := s.Set(k, []byte("v"), SetOptions{})
 				if errors.Is(err, ErrClosed) {
 					return
 				}
@@ -136,7 +136,7 @@ func TestCloseKeepsAcknowledgedWrites(t *testing.T) {
 func TestWritesAfterCloseFail(t *testing.T) {
 	s := openTestSQLite(t, filepath.Join(t.TempDir(), "closed.db"))
 	s.Close()
-	if err := s.Set("k", []byte("v")); !errors.Is(err, ErrClosed) {
+	if err := s.Set("k", []byte("v"), SetOptions{}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Set after Close: got %v, want ErrClosed", err)
 	}
 	if _, err := s.Delete("k"); !errors.Is(err, ErrClosed) {
@@ -163,7 +163,7 @@ func BenchmarkSQLiteSetParallel(b *testing.B) {
 			i++
 			k := fmt.Sprint(i)
 			n.Unlock()
-			if err := s.Set(k, val); err != nil {
+			if err := s.Set(k, val, SetOptions{}); err != nil {
 				b.Fatal(err)
 			}
 		}

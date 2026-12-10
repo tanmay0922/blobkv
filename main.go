@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/tanmay0922/blobkv/internal/server"
 	"github.com/tanmay0922/blobkv/internal/store"
@@ -20,6 +21,8 @@ func main() {
 	dataDir := flag.String("data", "data", "directory for the shard database files")
 	shards := flag.Int("shards", 16, "number of SQLite shard files (fixed once data is written)")
 	compress := flag.Bool("compress", true, "compress values with zstd when that saves space")
+	cleanupEvery := flag.Duration("cleanup-interval", time.Second, "how often expired keys are removed from disk")
+	cleanupChunk := flag.Int("cleanup-chunk", 1000, "expired rows deleted per cleanup step")
 	memory := flag.Bool("memory", false, "keep data in memory only (lost on exit)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -35,7 +38,11 @@ func main() {
 		st = store.NewMemory()
 		log.Info("using in-memory store")
 	} else {
-		s, err := store.OpenSharded(*dataDir, *shards, store.Options{Compress: *compress})
+		s, err := store.OpenSharded(*dataDir, *shards, store.Options{
+			Compress:        *compress,
+			CleanupInterval: *cleanupEvery,
+			CleanupChunk:    *cleanupChunk,
+		})
 		if err != nil {
 			log.Error("could not open database", "dir", *dataDir, "err", err)
 			os.Exit(1)

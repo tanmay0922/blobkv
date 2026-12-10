@@ -29,6 +29,8 @@ Flags:
 | `-data` | `data` | directory for the shard files |
 | `-shards` | `16` | number of SQLite shard files (fixed once data is written) |
 | `-compress` | `true` | compress values with zstd when that saves space |
+| `-cleanup-interval` | `1s` | how often expired keys are removed from disk |
+| `-cleanup-chunk` | `1000` | expired rows deleted per cleanup step |
 | `-memory` | off | keep data in memory only (lost on exit) |
 | `-debug` | off | debug logging |
 
@@ -44,10 +46,14 @@ sqlite3 data/shard-000.db "SELECT CAST(key AS TEXT), length(data) FROM blobs"
 |---|---|
 | `PING [message]` | `PONG`, or the message |
 | `ECHO message` | the message |
-| `SET key value` | `OK` |
+| `SET key value [EX s \| PX ms \| EXAT unix-s \| PXAT unix-ms \| KEEPTTL]` | `OK` |
+| `SETEX key seconds value`, `PSETEX key ms value` | `OK` |
 | `GET key` | the value, or nil |
 | `DEL key [key ...]` | number of keys removed |
 | `EXISTS key [key ...]` | number of keys that exist |
+| `EXPIRE key s`, `PEXPIRE key ms`, `EXPIREAT key unix-s`, `PEXPIREAT key unix-ms` | 1 if set, 0 if the key doesn't exist; a past time deletes the key |
+| `TTL key`, `PTTL key` | seconds / ms left; -1 = no expiry, -2 = no such key |
+| `PERSIST key` | 1 if an expiry was removed, else 0 |
 | `INFO` | server statistics, including group-commit batch sizes |
 | `QUIT` | `OK`, then closes the connection |
 
@@ -121,6 +127,35 @@ already-compressed data such as images), the value is stored raw instead.
 - Decompression output is capped at 256 MiB, to refuse "zip bombs".
 - `INFO` shows `bytes_in`, `bytes_stored` and `compression_ratio`.
 
+### Expiry (TTL)
+
+- Each row has `expires_at` (Unix ms, `NULL` = never). **Every read checks it**, so a key
+  disappears the moment it expires, even before it is physically deleted.
+- A **partial index** (`WHERE expires_at IS NOT NULL`) holds only keys that have an expiry,
+  so keys without one add no index cost. A test checks the cleanup query plan uses it.
+- **Background cleanup** runs every second per shard and deletes expired rows **in chunks of
+  1,000, each chunk a separate item in the shard's write queue**. Normal writes slot in
+  between chunks, and cleanup never competes with the writer for SQLite's write lock.
+- Writes treat an expired-but-not-yet-deleted row as missing: `DEL` returns 0, `EXPIRE`
+  returns 0, `SET … KEEPTTL` starts a fresh key with no expiry.
+- The in-memory store does the same lazily, plus Redis-style random sampling on writes.
+
+**Why chunks matter**: 400,000 keys expiring at once while 64 clients write 4 KB JSON
+(4 shards):
+
+| Cleanup | SET/s | p99 | p99.9 | max |
+|---|---|---|---|---|
+| nothing expiring (baseline) | 58,861 | 7.9 ms | 9.1 ms | 11.9 ms |
+| one big `DELETE` per shard | 55,797 | 7.9 ms | 45.1 ms | **160.0 ms** |
+| chunks of 1,000 (default) | 50,421 | 10.2 ms | 23.5 ms | **51.7 ms** |
+| chunks of 200 | 45,381 | 12.0 ms | 16.9 ms | **31.7 ms** |
+
+One big delete holds a shard's writer for ~100k rows, so writes queued behind it wait up to
+160 ms. Chunking cuts the worst case 3–5×, but the total cleanup work is the same, so it
+spreads out as a small cost on throughput and p99. Smaller chunks trade more throughput for
+a lower worst case. (Zerodha hit the same problem: their p99 spiked to 30–50 ms until they
+moved cleanup into the writer and chunked it.)
+
 ### Storage (SQLite, per shard)
 
 - One table, `blobs(key BLOB PRIMARY KEY, data BLOB, created_at, updated_at)`.
@@ -140,7 +175,7 @@ already-compressed data such as images), the value is stored raw instead.
 - [x] **3. Sharding**: spread keys over N SQLite files with consistent hashing
 - [x] **4. Group commit**: one writer per shard, batching many writes into one transaction
 - [x] **5. Compression**: zstd
-- [ ] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
+- [x] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
 - [ ] **7. Benchmarks**: 1 shard vs. many, with charts; investigate p99 spikes
 - [ ] **8. Cluster mode**: hash slots and `MOVED` redirects across nodes
 

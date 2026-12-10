@@ -38,24 +38,35 @@ var ErrClosed = errors.New("store is closed")
 // pile up in the queue, and the next batch takes all of them. A write that
 // arrives when the writer is idle is committed immediately, so batching adds
 // no delay when the server is quiet and helps most when it is busy.
+//
+// Expired keys are hidden from reads immediately (every query checks
+// expires_at) and removed later by a background cleanup, which also goes
+// through the writer queue in small chunks so it never blocks normal writes
+// for long.
 type SQLite struct {
 	path     string
 	compress bool
 	writer   *sql.DB
 	readers  *sql.DB
 
-	setStmt *sql.Stmt
-	delStmt *sql.Stmt
+	stmts writeStmts
 
 	queue     chan *writeOp
+	closeOnce sync.Once
+	closeErr  error
 	closeMu   sync.RWMutex // guards closed and sending on queue
 	closed    bool
 	writerEnd chan struct{} // closed when the writer goroutine exits
+
+	cleanupChunk int
+	stopCleanup  chan struct{}
+	cleanupEnd   chan struct{} // closed when the cleanup goroutine exits
 
 	batches     atomic.Int64
 	writeOps    atomic.Int64
 	bytesIn     atomic.Int64 // value bytes received by SET
 	bytesStored atomic.Int64 // value bytes written to disk after compression
+	expired     atomic.Int64 // keys removed by cleanup
 }
 
 // Options configures a SQLite store.
@@ -64,18 +75,43 @@ type Options struct {
 	Readers int
 	// Compress stores values compressed with zstd when that saves space.
 	Compress bool
+	// CleanupInterval is how often expired keys are removed from disk.
+	// 0 means the default (1s); a negative value disables cleanup.
+	CleanupInterval time.Duration
+	// CleanupChunk is how many expired rows one cleanup step deletes
+	// (0 = default, 1000).
+	CleanupChunk int
 }
+
+const (
+	defaultCleanupInterval = time.Second
+	defaultCleanupChunk    = 1000
+)
+
+type opKind uint8
+
+const (
+	opSet     opKind = iota // SET key value [expiry]
+	opDel                   // DEL key [key ...]
+	opExpire                // EXPIRE key at
+	opPersist               // PERSIST key
+	opCleanup               // remove up to limit expired rows
+)
 
 // writeOp is one write waiting in the queue.
 type writeOp struct {
-	set   bool     // true: SET key = value; false: DEL keys
-	keys  []string // one key for a SET, one or more for a DEL
-	value []byte   // as stored: possibly compressed
-	enc   int      // encRaw or encZstd
-	size  int      // original (uncompressed) length
+	kind opKind
+	keys []string // one key, or several for a DEL
 
-	deleted int        // DEL result: how many keys existed
-	done    chan error // receives the outcome once the batch commits
+	value     []byte // opSet: as stored, possibly compressed
+	enc       int    // opSet: encRaw or encZstd
+	size      int    // opSet: original (uncompressed) length
+	expiresAt int64  // opSet, opExpire: Unix ms, 0 = never
+	keepTTL   bool   // opSet
+	limit     int    // opCleanup
+
+	result int        // DEL: live keys deleted; EXPIRE/PERSIST: 1 if changed; cleanup: rows removed
+	done   chan error // receives the outcome once the batch commits
 }
 
 const (
@@ -117,16 +153,48 @@ CREATE TABLE IF NOT EXISTS blobs (
 	created_at INTEGER NOT NULL,  -- Unix time in milliseconds
 	updated_at INTEGER NOT NULL,
 	enc        INTEGER NOT NULL DEFAULT 0,  -- 0 = raw, 1 = zstd
-	raw_size   INTEGER                      -- length before compression
+	raw_size   INTEGER,                     -- length before compression
+	expires_at INTEGER                      -- Unix ms; NULL = never expires
 );`
 
 // Columns added after the first version of the table. Databases created
-// earlier are upgraded in place with ALTER TABLE; old rows get enc = 0
-// (raw) and raw_size = NULL, which is exactly right for them.
+// earlier are upgraded in place with ALTER TABLE; old rows get the default
+// (enc = 0: raw, raw_size and expires_at NULL), which is right for them.
 var addedColumns = []struct{ name, def string }{
 	{"enc", "INTEGER NOT NULL DEFAULT 0"},
 	{"raw_size", "INTEGER"},
+	{"expires_at", "INTEGER"},
 }
+
+// A partial index: only rows that have an expiry are in it, so keys
+// without one cost nothing extra on every write. Cleanup uses it to find
+// expired rows without scanning the whole table.
+const expiryIndex = `CREATE INDEX IF NOT EXISTS blobs_expires_at ON blobs (expires_at) WHERE expires_at IS NOT NULL`
+
+// live is the condition every read and write uses to ignore expired rows.
+// ?2 is always "now".
+const live = `(expires_at IS NULL OR expires_at > ?2)`
+
+type writeStmts struct {
+	set, setKeepTTL, del, expire, persist, cleanup *sql.Stmt
+}
+
+func (w writeStmts) all() []*sql.Stmt {
+	return []*sql.Stmt{w.set, w.setKeepTTL, w.del, w.expire, w.persist, w.cleanup}
+}
+
+// The SET statements are "upserts": insert a new row, or if the key exists,
+// replace it. created_at is kept for a live key but reset when the old row
+// had already expired (to the user it is a brand-new key).
+// Parameters: ?1 key, ?2 now, ?3 data, ?4 enc, ?5 raw_size, ?6 expires_at.
+const setSQL = `
+	INSERT INTO blobs (key, data, enc, raw_size, expires_at, created_at, updated_at)
+	VALUES (?1, ?3, ?4, ?5, ?6, ?2, ?2)
+	ON CONFLICT (key) DO UPDATE SET
+		data = excluded.data, enc = excluded.enc, raw_size = excluded.raw_size,
+		created_at = CASE WHEN blobs.expires_at <= ?2 THEN ?2 ELSE blobs.created_at END,
+		updated_at = ?2,
+		expires_at = %s`
 
 // OpenSQLite opens (or creates) the database file at path.
 func OpenSQLite(path string, opts Options) (*SQLite, error) {
@@ -135,16 +203,32 @@ func OpenSQLite(path string, opts Options) (*SQLite, error) {
 	}
 
 	s := &SQLite{
-		path:      path,
-		compress:  opts.Compress,
-		queue:     make(chan *writeOp, queueSize),
-		writerEnd: make(chan struct{}),
+		path:         path,
+		compress:     opts.Compress,
+		queue:        make(chan *writeOp, queueSize),
+		writerEnd:    make(chan struct{}),
+		cleanupChunk: opts.CleanupChunk,
+		stopCleanup:  make(chan struct{}),
+		cleanupEnd:   make(chan struct{}),
+	}
+	if s.cleanupChunk <= 0 {
+		s.cleanupChunk = defaultCleanupChunk
 	}
 	if err := s.open(opts.Readers); err != nil {
 		s.closeDBs()
 		return nil, err
 	}
 	go s.runWriter()
+
+	interval := opts.CleanupInterval
+	if interval == 0 {
+		interval = defaultCleanupInterval
+	}
+	if interval > 0 {
+		go s.runCleanup(interval)
+	} else {
+		close(s.cleanupEnd)
+	}
 	return s, nil
 }
 
@@ -166,21 +250,32 @@ func (s *SQLite) open(readers int) error {
 	if err := s.upgradeSchema(); err != nil {
 		return fmt.Errorf("upgrade %s: %w", s.path, err)
 	}
+	if _, err := s.writer.Exec(expiryIndex); err != nil {
+		return fmt.Errorf("create expiry index: %w", err)
+	}
 
 	// Prepared statements are parsed by SQLite once and reused.
-	// "Upsert": insert a new row, or if the key exists, replace its data
-	// while keeping the original created_at.
-	s.setStmt, err = s.writer.Prepare(`
-		INSERT INTO blobs (key, data, enc, raw_size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (key) DO UPDATE SET
-			data = excluded.data, enc = excluded.enc, raw_size = excluded.raw_size,
-			updated_at = excluded.updated_at`)
-	if err != nil {
-		return err
-	}
-	s.delStmt, err = s.writer.Prepare(`DELETE FROM blobs WHERE key = ?`)
-	if err != nil {
-		return err
+	for _, p := range []struct {
+		stmt  **sql.Stmt
+		query string
+	}{
+		{&s.stmts.set, fmt.Sprintf(setSQL, "?6")},
+		// KEEPTTL keeps a live key's expiry; an expired old row's expiry
+		// is dropped, since that key no longer existed.
+		{&s.stmts.setKeepTTL, fmt.Sprintf(setSQL, "CASE WHEN blobs.expires_at > ?2 THEN blobs.expires_at ELSE NULL END")},
+		// Deleting an already-expired key does not count as deleting it;
+		// cleanup removes that row later.
+		{&s.stmts.del, `DELETE FROM blobs WHERE key = ?1 AND ` + live},
+		{&s.stmts.expire, `UPDATE blobs SET expires_at = ?3, updated_at = ?2 WHERE key = ?1 AND ` + live},
+		{&s.stmts.persist, `UPDATE blobs SET expires_at = NULL, updated_at = ?2 WHERE key = ?1 AND expires_at > ?2`},
+		// Delete at most ?3 expired rows. The inner SELECT uses the
+		// partial index, so it finds them without scanning the table.
+		{&s.stmts.cleanup, `DELETE FROM blobs WHERE rowid IN
+			(SELECT rowid FROM blobs WHERE expires_at <= ?2 LIMIT ?3)`},
+	} {
+		if *p.stmt, err = s.writer.Prepare(p.query); err != nil {
+			return err
+		}
 	}
 
 	s.readers, err = sql.Open("sqlite", s.path+"?"+readerPragmas)
@@ -224,14 +319,16 @@ func (s *SQLite) upgradeSchema() error {
 	return nil
 }
 
+// ---- Reads: straight to the reader pool ----
+
 func (s *SQLite) Get(key string) ([]byte, bool, error) {
 	var (
 		data    []byte
 		enc     int
 		rawSize sql.NullInt64
 	)
-	err := s.readers.QueryRow(`SELECT data, enc, raw_size FROM blobs WHERE key = ?`, []byte(key)).
-		Scan(&data, &enc, &rawSize)
+	err := s.readers.QueryRow(`SELECT data, enc, raw_size FROM blobs WHERE key = ?1 AND `+live,
+		[]byte(key), NowMillis()).Scan(&data, &enc, &rawSize)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -250,7 +347,39 @@ func (s *SQLite) Get(key string) ([]byte, bool, error) {
 	return data, true, nil
 }
 
-func (s *SQLite) Set(key string, value []byte) error {
+func (s *SQLite) Exists(keys ...string) (int, error) {
+	now := NowMillis()
+	total := 0
+	for _, k := range keys {
+		var one int
+		err := s.readers.QueryRow(`SELECT 1 FROM blobs WHERE key = ?1 AND `+live, []byte(k), now).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		total++
+	}
+	return total, nil
+}
+
+func (s *SQLite) ExpiresAt(key string) (int64, bool, error) {
+	var at int64
+	err := s.readers.QueryRow(`SELECT coalesce(expires_at, 0) FROM blobs WHERE key = ?1 AND `+live,
+		[]byte(key), NowMillis()).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return at, true, nil
+}
+
+// ---- Writes: through the queue to the writer goroutine ----
+
+func (s *SQLite) Set(key string, value []byte, opts SetOptions) error {
 	// Compress here, in the caller's goroutine, not in the writer: the
 	// writer is one goroutine per shard, but there is one caller goroutine
 	// per client connection, so compression runs on all CPU cores at once.
@@ -261,7 +390,11 @@ func (s *SQLite) Set(key string, value []byte) error {
 		// already a fresh buffer.)
 		stored = append([]byte(nil), value...)
 	}
-	op := &writeOp{set: true, keys: []string{key}, value: stored, enc: enc, size: len(value)}
+	op := &writeOp{
+		kind: opSet, keys: []string{key},
+		value: stored, enc: enc, size: len(value),
+		expiresAt: opts.ExpiresAt, keepTTL: opts.KeepTTL,
+	}
 	if err := s.submit(op); err != nil {
 		return err
 	}
@@ -273,27 +406,65 @@ func (s *SQLite) Set(key string, value []byte) error {
 // Delete removes the keys in one transaction: either all of them are
 // deleted or none are.
 func (s *SQLite) Delete(keys ...string) (int, error) {
-	op := &writeOp{keys: keys}
+	op := &writeOp{kind: opDel, keys: keys}
 	if err := s.submit(op); err != nil {
 		return 0, err
 	}
-	return op.deleted, nil
+	return op.result, nil
 }
 
-func (s *SQLite) Exists(keys ...string) (int, error) {
-	total := 0
-	for _, k := range keys {
-		var one int
-		err := s.readers.QueryRow(`SELECT 1 FROM blobs WHERE key = ?`, []byte(k)).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		total++
+func (s *SQLite) Expire(key string, at int64) (bool, error) {
+	op := &writeOp{kind: opExpire, keys: []string{key}, expiresAt: at}
+	if err := s.submit(op); err != nil {
+		return false, err
 	}
-	return total, nil
+	return op.result > 0, nil
+}
+
+func (s *SQLite) Persist(key string) (bool, error) {
+	op := &writeOp{kind: opPersist, keys: []string{key}}
+	if err := s.submit(op); err != nil {
+		return false, err
+	}
+	return op.result > 0, nil
+}
+
+// RemoveExpired deletes expired rows from disk, one chunk per queued write
+// so normal writes are interleaved between chunks. It returns how many rows
+// it removed.
+func (s *SQLite) RemoveExpired() (int, error) {
+	total := 0
+	for {
+		op := &writeOp{kind: opCleanup, limit: s.cleanupChunk}
+		if err := s.submit(op); err != nil {
+			return total, err
+		}
+		total += op.result
+		if op.result < s.cleanupChunk {
+			return total, nil // fewer than a full chunk: nothing left
+		}
+		select {
+		case <-s.stopCleanup:
+			return total, nil
+		default:
+		}
+	}
+}
+
+func (s *SQLite) runCleanup(interval time.Duration) {
+	defer close(s.cleanupEnd)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stopCleanup:
+			return
+		case <-t.C:
+			if _, err := s.RemoveExpired(); errors.Is(err, ErrClosed) {
+				return
+			}
+		}
+	}
 }
 
 // submit puts a write in the queue and waits until its batch has committed.
@@ -351,6 +522,9 @@ func (s *SQLite) commit(batch []*writeOp) {
 		if err != nil {
 			op.done <- err // the transaction failed: nothing in it was saved
 		} else {
+			if op.kind == opCleanup && errs[i] == nil {
+				s.expired.Add(int64(op.result))
+			}
 			op.done <- errs[i]
 		}
 	}
@@ -366,28 +540,72 @@ func (s *SQLite) applyBatch(batch []*writeOp, errs []error) error {
 	}
 	defer tx.Rollback() // does nothing once Commit has succeeded
 
-	setStmt, delStmt := tx.Stmt(s.setStmt), tx.Stmt(s.delStmt)
-	now := time.Now().UnixMilli()
-
+	// One "now" for the whole batch, so every write in it agrees on which
+	// keys have expired.
+	now := NowMillis()
 	for i, op := range batch {
-		if op.set {
-			_, errs[i] = setStmt.Exec([]byte(op.keys[0]), op.value, op.enc, op.size, now, now)
-			continue
-		}
-		// A DEL of several keys runs as one savepoint, so it stays
-		// all-or-nothing even though it shares a transaction with others.
-		errs[i] = s.applyDelete(tx, delStmt, op)
+		errs[i] = s.apply(tx, op, now)
 	}
 	return tx.Commit()
 }
 
-func (s *SQLite) applyDelete(tx *sql.Tx, delStmt *sql.Stmt, op *writeOp) error {
+func (s *SQLite) apply(tx *sql.Tx, op *writeOp, now int64) error {
+	var key []byte
+	if len(op.keys) > 0 {
+		key = []byte(op.keys[0])
+	}
+	switch op.kind {
+	case opSet:
+		stmt := s.stmts.set
+		if op.keepTTL {
+			stmt = s.stmts.setKeepTTL
+		}
+		var exp any // NULL unless the key gets an expiry
+		if op.expiresAt != 0 {
+			exp = op.expiresAt
+		}
+		_, err := tx.Stmt(stmt).Exec(key, now, op.value, op.enc, op.size, exp)
+		return err
+
+	case opDel:
+		return s.applyDelete(tx, op, now)
+
+	case opExpire:
+		if op.expiresAt <= now { // an expiry in the past deletes the key
+			return s.exec(tx, s.stmts.del, op, key, now)
+		}
+		return s.exec(tx, s.stmts.expire, op, key, now, op.expiresAt)
+
+	case opPersist:
+		return s.exec(tx, s.stmts.persist, op, key, now)
+
+	case opCleanup:
+		return s.exec(tx, s.stmts.cleanup, op, nil, now, op.limit)
+	}
+	return fmt.Errorf("unknown write kind %d", op.kind)
+}
+
+// exec runs stmt and stores the number of affected rows in op.result.
+func (s *SQLite) exec(tx *sql.Tx, stmt *sql.Stmt, op *writeOp, args ...any) error {
+	res, err := tx.Stmt(stmt).Exec(args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	op.result = int(n)
+	return err
+}
+
+// applyDelete runs a DEL of several keys as one savepoint, so it stays
+// all-or-nothing even though it shares a transaction with other writes.
+func (s *SQLite) applyDelete(tx *sql.Tx, op *writeOp, now int64) error {
 	if _, err := tx.Exec(`SAVEPOINT del`); err != nil {
 		return err
 	}
+	del := tx.Stmt(s.stmts.del)
 	n := 0
 	for _, k := range op.keys {
-		res, err := delStmt.Exec([]byte(k))
+		res, err := del.Exec([]byte(k), now)
 		if err == nil {
 			var affected int64
 			affected, err = res.RowsAffected()
@@ -402,40 +620,44 @@ func (s *SQLite) applyDelete(tx *sql.Tx, delStmt *sql.Stmt, op *writeOp) error {
 	if _, err := tx.Exec(`RELEASE del`); err != nil {
 		return err
 	}
-	op.deleted = n
+	op.result = n
 	return nil
 }
 
-// Stats reports write and compression counters since the store opened.
+// Stats reports write, compression and expiry counters since the store opened.
 func (s *SQLite) Stats() Stats {
 	return Stats{
 		WriteOps:     s.writeOps.Load(),
 		WriteBatches: s.batches.Load(),
 		BytesIn:      s.bytesIn.Load(),
 		BytesStored:  s.bytesStored.Load(),
+		ExpiredKeys:  s.expired.Load(),
 	}
 }
 
-// Close finishes the writes already queued, then closes the database. When
-// the last connection closes, SQLite merges the WAL file back into the main
-// database file.
+// Close stops cleanup, finishes the writes already queued, then closes the
+// database. When the last connection closes, SQLite merges the WAL file
+// back into the main database file.
+// It is safe to call more than once.
 func (s *SQLite) Close() error {
-	s.closeMu.Lock()
-	if s.closed {
-		s.closeMu.Unlock()
-		return nil
-	}
-	s.closed = true
-	close(s.queue) // no sender can be mid-send: they hold closeMu.RLock
-	s.closeMu.Unlock()
+	s.closeOnce.Do(func() {
+		close(s.stopCleanup)
+		<-s.cleanupEnd // its writes still go through: the queue is open
 
-	<-s.writerEnd
-	return s.closeDBs()
+		s.closeMu.Lock()
+		s.closed = true
+		close(s.queue) // no sender can be mid-send: they hold closeMu.RLock
+		s.closeMu.Unlock()
+
+		<-s.writerEnd
+		s.closeErr = s.closeDBs()
+	})
+	return s.closeErr
 }
 
 func (s *SQLite) closeDBs() error {
 	var errs []error
-	for _, st := range []*sql.Stmt{s.setStmt, s.delStmt} {
+	for _, st := range s.stmts.all() {
 		if st != nil {
 			errs = append(errs, st.Close())
 		}

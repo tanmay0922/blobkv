@@ -15,7 +15,7 @@ func TestShardedSpreadsKeysAcrossFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 400; i++ {
-		if err := s.Set(fmt.Sprintf("k%d", i), []byte("v")); err != nil {
+		if err := s.Set(fmt.Sprintf("k%d", i), []byte("v"), SetOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}

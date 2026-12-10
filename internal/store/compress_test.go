@@ -42,7 +42,7 @@ func TestCompressionChoosesEncoding(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if err := s.Set(c.name, c.value); err != nil {
+			if err := s.Set(c.name, c.value, SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			size, enc := storedRow(t, s, c.name)
@@ -67,11 +67,11 @@ func TestCompressionSettingCanChange(t *testing.T) {
 	v1, v2 := payload.Layout(1, 8<<10), payload.Layout(2, 8<<10)
 
 	s, _ := OpenSQLite(path, Options{Compress: false})
-	s.Set("written-raw", v1)
+	s.Set("written-raw", v1, SetOptions{})
 	s.Close()
 
 	s, _ = OpenSQLite(path, Options{Compress: true})
-	s.Set("written-zstd", v2)
+	s.Set("written-zstd", v2, SetOptions{})
 	s.Close()
 
 	s, _ = OpenSQLite(path, Options{Compress: false})
@@ -110,7 +110,7 @@ func TestUpgradeFromOldSchema(t *testing.T) {
 		t.Fatalf("legacy row: got %q, %v, %v", got, ok, err)
 	}
 	big := payload.Layout(3, 16<<10)
-	if err := s.Set("new", big); err != nil {
+	if err := s.Set("new", big, SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := s.Get("new"); !bytes.Equal(got, big) {
@@ -141,7 +141,7 @@ func TestCompressionStats(t *testing.T) {
 	}
 	defer s.Close()
 	for i := uint64(0); i < 20; i++ {
-		if err := s.Set(string(rune('a'+i)), payload.Layout(i, 32<<10)); err != nil {
+		if err := s.Set(string(rune('a'+i)), payload.Layout(i, 32<<10), SetOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}

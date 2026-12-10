@@ -125,6 +125,6 @@ func report(name string, lat []time.Duration, elapsed time.Duration, size int) {
 		return fmt.Sprintf("%.2fms", float64(d.Microseconds())/1000)
 	}
 	rate := float64(len(lat)) / elapsed.Seconds()
-	fmt.Printf("%s: %8.0f ops/s  %7.1f MB/s  p50=%s  p99=%s  p99.9=%s\n",
-		name, rate, rate*float64(size)/1e6, pct(0.50), pct(0.99), pct(0.999))
+	fmt.Printf("%s: %8.0f ops/s  %7.1f MB/s  p50=%s  p99=%s  p99.9=%s  max=%s\n",
+		name, rate, rate*float64(size)/1e6, pct(0.50), pct(0.99), pct(0.999), pct(1))
 }

@@ -114,8 +114,33 @@ func (s *Sharded) Get(key string) ([]byte, bool, error) {
 	return s.shardFor(key).Get(key)
 }
 
-func (s *Sharded) Set(key string, value []byte) error {
-	return s.shardFor(key).Set(key, value)
+func (s *Sharded) Set(key string, value []byte, opts SetOptions) error {
+	return s.shardFor(key).Set(key, value, opts)
+}
+
+func (s *Sharded) Expire(key string, at int64) (bool, error) {
+	return s.shardFor(key).Expire(key, at)
+}
+
+func (s *Sharded) Persist(key string) (bool, error) {
+	return s.shardFor(key).Persist(key)
+}
+
+func (s *Sharded) ExpiresAt(key string) (int64, bool, error) {
+	return s.shardFor(key).ExpiresAt(key)
+}
+
+// RemoveExpired runs expiry cleanup on every shard now.
+func (s *Sharded) RemoveExpired() (int, error) {
+	total := 0
+	for _, shard := range s.shards {
+		n, err := shard.RemoveExpired()
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 // Delete groups keys by shard and deletes each group in that shard's own

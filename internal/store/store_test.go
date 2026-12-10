@@ -66,32 +66,32 @@ func TestStoreContract(t *testing.T) {
 
 			mustGet("a", nil, false)
 
-			if err := s.Set("a", []byte("one")); err != nil {
+			if err := s.Set("a", []byte("one"), SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			mustGet("a", []byte("one"), true)
 
 			// Overwrite.
-			if err := s.Set("a", []byte("two")); err != nil {
+			if err := s.Set("a", []byte("two"), SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			mustGet("a", []byte("two"), true)
 
 			// Empty value: the key exists, with zero bytes.
-			if err := s.Set("empty", []byte{}); err != nil {
+			if err := s.Set("empty", []byte{}, SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			mustGet("empty", []byte{}, true)
 
 			// Binary keys and values.
 			bin := []byte{0, 1, 2, 0xff, '\r', '\n'}
-			if err := s.Set(string(bin), bin); err != nil {
+			if err := s.Set(string(bin), bin, SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			mustGet(string(bin), bin, true)
 
 			// Keys that differ only by case are different keys.
-			if err := s.Set("A", []byte("upper")); err != nil {
+			if err := s.Set("A", []byte("upper"), SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			mustGet("a", []byte("two"), true)
@@ -103,7 +103,7 @@ func TestStoreContract(t *testing.T) {
 
 			// The caller may reuse its buffer after Set.
 			buf := []byte("orig")
-			if err := s.Set("buf", buf); err != nil {
+			if err := s.Set("buf", buf, SetOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			copy(buf, "XXXX")
@@ -125,7 +125,7 @@ func TestStoreConcurrent(t *testing.T) {
 					defer wg.Done()
 					for i := 0; i < 50; i++ {
 						k := fmt.Sprintf("w%d-k%d", w, i)
-						if err := s.Set(k, []byte(k)); err != nil {
+						if err := s.Set(k, []byte(k), SetOptions{}); err != nil {
 							t.Error(err)
 							return
 						}
@@ -149,7 +149,7 @@ func TestSQLitePersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Set("survivor", []byte("still here")); err != nil {
+	if err := s.Set("survivor", []byte("still here"), SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -176,7 +176,7 @@ func TestSQLiteLargeValue(t *testing.T) {
 	defer s.Close()
 
 	big := bytes.Repeat([]byte("0123456789abcdef"), 5<<20/16) // 5 MiB
-	if err := s.Set("big", big); err != nil {
+	if err := s.Set("big", big, SetOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	v, ok, err := s.Get("big")
