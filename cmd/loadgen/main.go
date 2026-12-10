@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math/rand/v2"
@@ -27,6 +28,7 @@ func main() {
 	size := flag.Int("size", 64<<10, "approximate value size in bytes")
 	writes := flag.Float64("writes", 1.0, "fraction of requests that are SET (rest are GET)")
 	keyspace := flag.Int("keys", 20000, "number of distinct keys")
+	jsonOut := flag.Bool("json", false, "print one JSON object with the results instead of text")
 	flag.Parse()
 
 	ctx := context.Background()
@@ -48,7 +50,9 @@ func main() {
 
 	// If reads are part of the mix, fill the keyspace first so GETs hit.
 	if *writes < 1 {
-		fmt.Printf("preloading %d keys…\n", *keyspace)
+		if !*jsonOut {
+			fmt.Printf("preloading %d keys…\n", *keyspace)
+		}
 		pipe := rdb.Pipeline()
 		for k := 0; k < *keyspace; k++ {
 			pipe.Set(ctx, key(k), values[k%len(values)], 0)
@@ -103,10 +107,21 @@ func main() {
 	wg.Wait()
 	elapsed := time.Since(start)
 
-	fmt.Printf("%d clients, %d requests, value ≈ %d bytes, %.0f%% writes, %.2fs\n",
-		*clients, *total, avgSize, *writes*100, elapsed.Seconds())
-	report("SET", slices.Concat(setLat...), elapsed, avgSize)
-	report("GET", slices.Concat(getLat...), elapsed, avgSize)
+	sets, gets := slices.Concat(setLat...), slices.Concat(getLat...)
+	if *jsonOut {
+		out := map[string]any{"value_bytes": avgSize, "clients": *clients, "writes": *writes, "seconds": elapsed.Seconds()}
+		for name, lat := range map[string][]time.Duration{"set": sets, "get": gets} {
+			if s := summarize(lat, elapsed); s != nil {
+				out[name] = s
+			}
+		}
+		json.NewEncoder(os.Stdout).Encode(out)
+	} else {
+		fmt.Printf("%d clients, %d requests, value ≈ %d bytes, %.0f%% writes, %.2fs\n",
+			*clients, *total, avgSize, *writes*100, elapsed.Seconds())
+		report("SET", sets, elapsed, avgSize)
+		report("GET", gets, elapsed, avgSize)
+	}
 	if n := failed.Load(); n > 0 {
 		fmt.Printf("FAILED requests: %d\n", n)
 		os.Exit(1)
@@ -114,6 +129,21 @@ func main() {
 }
 
 func key(i int) string { return fmt.Sprintf("layout:user:%06d", i) }
+
+// summarize returns throughput and latency percentiles (in ms) for JSON output.
+func summarize(lat []time.Duration, elapsed time.Duration) map[string]float64 {
+	if len(lat) == 0 {
+		return nil
+	}
+	slices.Sort(lat)
+	ms := func(p float64) float64 {
+		return float64(lat[min(len(lat)-1, int(float64(len(lat))*p))].Microseconds()) / 1000
+	}
+	return map[string]float64{
+		"ops": float64(len(lat)) / elapsed.Seconds(),
+		"p50": ms(0.50), "p99": ms(0.99), "p999": ms(0.999), "max": ms(1),
+	}
+}
 
 func report(name string, lat []time.Duration, elapsed time.Duration, size int) {
 	if len(lat) == 0 {

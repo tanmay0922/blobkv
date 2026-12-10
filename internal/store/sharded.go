@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 // MaxShards is a sanity limit; each shard is a database file with its own
@@ -182,9 +183,16 @@ func (s *Sharded) groupByShard(keys []string) map[int][]string {
 // Stats adds up the counters of all shards.
 func (s *Sharded) Stats() Stats {
 	var total Stats
+	var commits, checkpoints, waits []time.Duration
 	for _, shard := range s.shards {
 		total = total.add(shard.Stats())
+		commits = append(commits, shard.commitTimes.snapshot()...)
+		checkpoints = append(checkpoints, shard.checkpointTimes.snapshot()...)
+		waits = append(waits, shard.queueWaits.snapshot()...)
 	}
+	total.Commit = percentiles(commits)
+	total.Checkpoint = percentiles(checkpoints)
+	total.QueueWait = percentiles(waits)
 	return total
 }
 

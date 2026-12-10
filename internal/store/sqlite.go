@@ -62,6 +62,17 @@ type SQLite struct {
 	stopCleanup  chan struct{}
 	cleanupEnd   chan struct{} // closed when the cleanup goroutine exits
 
+	checkpointMode    CheckpointMode
+	checkpointDB      *sql.DB // background checkpointer's own connection
+	stopCheckpoint    chan struct{}
+	checkpointEnd     chan struct{} // closed when the checkpointer exits
+	checkpoints       atomic.Int64
+	forcedCheckpoints atomic.Int64
+
+	commitTimes     latencyRing // how long each batch transaction took
+	queueWaits      latencyRing // how long writes waited before their batch started
+	checkpointTimes latencyRing
+
 	batches     atomic.Int64
 	writeOps    atomic.Int64
 	bytesIn     atomic.Int64 // value bytes received by SET
@@ -81,6 +92,9 @@ type Options struct {
 	// CleanupChunk is how many expired rows one cleanup step deletes
 	// (0 = default, 1000).
 	CleanupChunk int
+	// Checkpoint chooses how the WAL is copied back into the database file
+	// (default CheckpointInline). See CheckpointMode.
+	Checkpoint CheckpointMode
 }
 
 const (
@@ -110,6 +124,7 @@ type writeOp struct {
 	keepTTL   bool   // opSet
 	limit     int    // opCleanup
 
+	queued time.Time  // when it entered the queue
 	result int        // DEL: live keys deleted; EXPIRE/PERSIST: 1 if changed; cleanup: rows removed
 	done   chan error // receives the outcome once the batch commits
 }
@@ -202,14 +217,21 @@ func OpenSQLite(path string, opts Options) (*SQLite, error) {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 
+	mode, err := parseCheckpointMode(opts.Checkpoint)
+	if err != nil {
+		return nil, err
+	}
 	s := &SQLite{
-		path:         path,
-		compress:     opts.Compress,
-		queue:        make(chan *writeOp, queueSize),
-		writerEnd:    make(chan struct{}),
-		cleanupChunk: opts.CleanupChunk,
-		stopCleanup:  make(chan struct{}),
-		cleanupEnd:   make(chan struct{}),
+		checkpointMode: mode,
+		stopCheckpoint: make(chan struct{}),
+		checkpointEnd:  make(chan struct{}),
+		path:           path,
+		compress:       opts.Compress,
+		queue:          make(chan *writeOp, queueSize),
+		writerEnd:      make(chan struct{}),
+		cleanupChunk:   opts.CleanupChunk,
+		stopCleanup:    make(chan struct{}),
+		cleanupEnd:     make(chan struct{}),
 	}
 	if s.cleanupChunk <= 0 {
 		s.cleanupChunk = defaultCleanupChunk
@@ -219,6 +241,12 @@ func OpenSQLite(path string, opts Options) (*SQLite, error) {
 		return nil, err
 	}
 	go s.runWriter()
+
+	if s.checkpointDB != nil {
+		go s.runCheckpointer(s.checkpointDB)
+	} else {
+		close(s.checkpointEnd)
+	}
 
 	interval := opts.CleanupInterval
 	if interval == 0 {
@@ -234,7 +262,12 @@ func OpenSQLite(path string, opts Options) (*SQLite, error) {
 
 func (s *SQLite) open(readers int) error {
 	var err error
-	s.writer, err = sql.Open("sqlite", s.path+"?"+writerPragmas)
+	pragmas := writerPragmas
+	if s.checkpointMode != CheckpointInline {
+		// The writer must never checkpoint by itself.
+		pragmas += "&_pragma=wal_autocheckpoint(0)"
+	}
+	s.writer, err = sql.Open("sqlite", s.path+"?"+pragmas)
 	if err != nil {
 		return err
 	}
@@ -288,6 +321,15 @@ func (s *SQLite) open(readers int) error {
 	s.readers.SetMaxOpenConns(readers)
 	s.readers.SetMaxIdleConns(readers)
 	s.readers.SetConnMaxIdleTime(0)
+
+	if s.checkpointMode == CheckpointBackground {
+		s.checkpointDB, err = sql.Open("sqlite", s.path+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			return err
+		}
+		s.checkpointDB.SetMaxOpenConns(1)
+		s.checkpointDB.SetConnMaxIdleTime(0)
+	}
 	return nil
 }
 
@@ -470,6 +512,7 @@ func (s *SQLite) runCleanup(interval time.Duration) {
 // submit puts a write in the queue and waits until its batch has committed.
 func (s *SQLite) submit(op *writeOp) error {
 	op.done = make(chan error, 1)
+	op.queued = time.Now()
 
 	s.closeMu.RLock()
 	if s.closed {
@@ -517,7 +560,12 @@ func (s *SQLite) commit(batch []*writeOp) {
 	s.writeOps.Add(int64(len(batch)))
 
 	errs := make([]error, len(batch))
+	start := time.Now()
+	for _, op := range batch {
+		s.queueWaits.add(start.Sub(op.queued))
+	}
 	err := s.applyBatch(batch, errs)
+	s.commitTimes.add(time.Since(start))
 	for i, op := range batch {
 		if err != nil {
 			op.done <- err // the transaction failed: nothing in it was saved
@@ -627,11 +675,17 @@ func (s *SQLite) applyDelete(tx *sql.Tx, op *writeOp, now int64) error {
 // Stats reports write, compression and expiry counters since the store opened.
 func (s *SQLite) Stats() Stats {
 	return Stats{
-		WriteOps:     s.writeOps.Load(),
-		WriteBatches: s.batches.Load(),
-		BytesIn:      s.bytesIn.Load(),
-		BytesStored:  s.bytesStored.Load(),
-		ExpiredKeys:  s.expired.Load(),
+		WriteOps:          s.writeOps.Load(),
+		WriteBatches:      s.batches.Load(),
+		BytesIn:           s.bytesIn.Load(),
+		BytesStored:       s.bytesStored.Load(),
+		ExpiredKeys:       s.expired.Load(),
+		Checkpoints:       s.checkpoints.Load(),
+		ForcedCheckpoints: s.forcedCheckpoints.Load(),
+		WALBytes:          s.walSize(),
+		Commit:            percentiles(s.commitTimes.snapshot()),
+		QueueWait:         percentiles(s.queueWaits.snapshot()),
+		Checkpoint:        percentiles(s.checkpointTimes.snapshot()),
 	}
 }
 
@@ -650,6 +704,8 @@ func (s *SQLite) Close() error {
 		s.closeMu.Unlock()
 
 		<-s.writerEnd
+		close(s.stopCheckpoint)
+		<-s.checkpointEnd
 		s.closeErr = s.closeDBs()
 	})
 	return s.closeErr
@@ -662,7 +718,9 @@ func (s *SQLite) closeDBs() error {
 			errs = append(errs, st.Close())
 		}
 	}
-	for _, db := range []*sql.DB{s.readers, s.writer} {
+	// The writer closes last: closing the last connection checkpoints the
+	// WAL into the main file and deletes it.
+	for _, db := range []*sql.DB{s.checkpointDB, s.readers, s.writer} {
 		if db != nil {
 			errs = append(errs, db.Close())
 		}

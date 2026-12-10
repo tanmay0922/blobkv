@@ -64,6 +64,13 @@ type Stats struct {
 	BytesIn      int64 // value bytes received by SET
 	BytesStored  int64 // value bytes written after compression
 	ExpiredKeys  int64 // expired keys removed by background cleanup
+
+	Checkpoints       int64       // WAL checkpoints run in the background
+	ForcedCheckpoints int64       // of those, blocking ones because the WAL grew too large
+	WALBytes          int64       // current total size of the WAL files
+	Commit            Percentiles // how long batch transactions take (recent)
+	QueueWait         Percentiles // how long writes wait in the queue before their batch starts
+	Checkpoint        Percentiles // how long background checkpoints take (recent)
 }
 
 func (a Stats) add(b Stats) Stats {
@@ -73,6 +80,11 @@ func (a Stats) add(b Stats) Stats {
 		BytesIn:      a.BytesIn + b.BytesIn,
 		BytesStored:  a.BytesStored + b.BytesStored,
 		ExpiredKeys:  a.ExpiredKeys + b.ExpiredKeys,
+
+		Checkpoints:       a.Checkpoints + b.Checkpoints,
+		ForcedCheckpoints: a.ForcedCheckpoints + b.ForcedCheckpoints,
+		WALBytes:          a.WALBytes + b.WALBytes,
+		// Percentiles cannot be added; Sharded merges the raw samples.
 	}
 }
 

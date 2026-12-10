@@ -31,6 +31,8 @@ Flags:
 | `-compress` | `true` | compress values with zstd when that saves space |
 | `-cleanup-interval` | `1s` | how often expired keys are removed from disk |
 | `-cleanup-chunk` | `1000` | expired rows deleted per cleanup step |
+| `-checkpoint` | `inline` | WAL checkpointing: `inline` (SQLite default), `background` (experimental), `off` (experiments only) |
+| `-pprof` | off | serve Go CPU/memory profiles, e.g. `127.0.0.1:6060` |
 | `-memory` | off | keep data in memory only (lost on exit) |
 | `-debug` | off | debug logging |
 
@@ -176,12 +178,93 @@ moved cleanup into the writer and chunked it.)
 - [x] **4. Group commit**: one writer per shard, batching many writes into one transaction
 - [x] **5. Compression**: zstd
 - [x] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
-- [ ] **7. Benchmarks**: 1 shard vs. many, with charts; investigate p99 spikes
+- [x] **7. Benchmarks**: every step compared, charts, p99 investigation (checkpoints, GC, CPU profile)
 - [ ] **8. Cluster mode**: hash slots and `MOVED` redirects across nodes
 
 ## Benchmarks
 
-Apple M5 MacBook Air (10 cores), server and client on the same machine.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bench-dark.svg">
+  <img alt="Writes per second, write latency p50 and p99, and disk used for each step of blobkv" src="docs/bench-light.svg">
+</picture>
+
+Every step built from its own commit and run under the same workload
+(`bench/compare_steps.sh`, then `uv run --with matplotlib bench/charts.py`). 64 clients,
+30,000 requests of ~67 KB realistic JSON, median of 3 runs. "Mixed" is 50% SET / 50% GET.
+
+| Step | SET/s | SET p50 | SET p99 | Mixed SET/s | Mixed GET/s | GET p99 | Disk |
+|---|---|---|---|---|---|---|---|
+| 1. memory only | 77,076 | 0.71 ms | 3.1 ms | 25,690 | 26,031 | 6.5 ms | — |
+| 2. SQLite (1 file) | 6,242 | 7.54 ms | 46.4 ms | 5,365 | 5,454 | 0.2 ms | 0.98 GB |
+| 3. + 16 shards | 11,152 | 2.25 ms | 35.3 ms | 9,734 | 9,858 | 2.5 ms | 1.02 GB |
+| 4. + group commit | 10,696 | 2.70 ms | 33.9 ms | 9,631 | 9,757 | 2.9 ms | 1.03 GB |
+| 5. + zstd | 19,440 | 1.96 ms | 16.9 ms | 13,212 | 13,414 | 9.2 ms | 204 MB |
+| 6. + TTL | 18,160 | 2.22 ms | 16.8 ms | 13,350 | 13,589 | 8.4 ms | 203 MB |
+| 7. current | 18,705 | 2.41 ms | 16.6 ms | 13,207 | 13,476 | 7.8 ms | 204 MB |
+
+- **Persistence costs 12×** (step 1 → 2). Each later step wins some of it back: sharding
+  (1.8×), then compression (1.7×), for **3× the step-2 write throughput, 3.8× lower write
+  p50, 2.8× lower write p99 and 5× less disk**.
+- **Group commit (step 4) does nothing for this workload**: with 16 shards, batches average
+  ~1.3 writes. It pays off with fewer shards or smaller values (see step 4 below).
+- Steps 6 and 7 added features, not speed, and cost none (within run-to-run noise).
+
+### Step 7: where does p99 come from?
+
+Steps 5 and 6 left write p99 near 15 ms while p50 was 2 ms. I tested suspects one at a time.
+New `INFO` fields made this possible: `commit_p50/p99/max_ms`, `queue_wait_p50/p99/max_ms`,
+`checkpoints`, `wal_bytes`.
+
+**Suspect 1: WAL checkpoints.** By default the commit that pushes the WAL past ~4 MB copies
+it into the database file before returning. Same workload, 60k writes, three modes:
+
+| `-checkpoint` | client p99 | commit p99 | commit max | WAL size at end |
+|---|---|---|---|---|
+| inline (SQLite default) | 15.5 ms | 6.8 ms | 34.6 ms | 67 MB |
+| off (never) | 12.2 ms | 4.7 ms | 33.5 ms | 1.4 GB |
+| background (separate connection) | 13.9 ms | 5.0 ms | 21.1 ms | 1.1 GB |
+
+Checkpoints are part of it but not most: p99 stays at 12 ms with no checkpoints at all.
+Background checkpointing cut the worst commit, but the WAL only restarts once it has been
+copied completely, which rarely happens under constant writes, so it grew to ~70 MB per
+shard. **Inline stays the default**; background is an experimental option, capped at 64 MB
+per shard.
+
+**Suspect 2: the Go garbage collector.** 1.4 GB/s of 64 KB buffers means ~80 GC cycles per
+second. `GOGC=400` cut GC cycles 4× (239 → 58) but p99 only moved 14.0 → 13.4 ms.
+
+**Suspect 3: CPU.** The server used **8 of 10 cores**. A CPU profile (`-pprof`) showed:
+
+| Where server CPU goes | Share |
+|---|---|
+| zstd compression | 23% |
+| `fcntl` locks on SQLite's shared-memory file (every transaction begin/commit) | 21% |
+| `pwrite` to the WAL | 19% |
+| reading requests from sockets | 15% |
+| `pread` | 8% |
+| `fsync` | 2% |
+
+**Conclusion.** Inside the store a typical write takes ~0.2 ms (0.02 ms queued + 0.17 ms
+commit). The 2 ms client p50 is mostly CPU contention with the load generator on the same
+laptop. The p99 is **queueing**: most commits take 0.17 ms, but an occasional slow one
+(5–10 ms, partly checkpoints) makes the writes queued behind it on that shard wait; queue
+wait p99 (8–12 ms) plus commit time ≈ client p99. Shard count doesn't change it:
+
+| Shards | SET/s | p99 | avg batch | server CPU |
+|---|---|---|---|---|
+| 2 | 15,774 | 15.5 ms | 4.8 | 520% |
+| 4 | 18,165 | 15.6 ms | 2.4 | 655% |
+| 8 | 20,700 | 15.1 ms | 1.7 | 773% |
+| 16 | 21,110 | 13.9 ms | 1.4 | 770% |
+
+Ideas not pursued: C SQLite through CGo (faster, but loses the single static binary),
+`unix-excl` locking to skip `fcntl`, and running the load generator on another machine to
+separate client and server CPU.
+
+### Per-step measurements
+
+Measured at the time of each step (different tools and settings, so compare within a table,
+not across them).
 
 `cmd/loadgen` sends **realistic JSON chart layouts** (studies, drawings, random prices and
 timestamps) through the standard [go-redis](https://github.com/redis/go-redis) client.

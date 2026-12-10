@@ -5,6 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tanmay0922/blobkv/internal/resp"
 	"github.com/tanmay0922/blobkv/internal/store"
@@ -306,6 +307,13 @@ func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {
 		fmt.Fprintf(&b, "\r\n# Compression\r\nbytes_in:%d\r\nbytes_stored:%d\r\ncompression_ratio:%.2f\r\n",
 			stats.BytesIn, stats.BytesStored, ratio)
 		fmt.Fprintf(&b, "\r\n# Expiry\r\nexpired_keys:%d\r\n", stats.ExpiredKeys)
+		ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+		fmt.Fprintf(&b, "\r\n# Persistence\r\ncommit_p50_ms:%.2f\r\ncommit_p99_ms:%.2f\r\ncommit_max_ms:%.2f\r\n",
+			ms(stats.Commit.P50), ms(stats.Commit.P99), ms(stats.Commit.Max))
+		fmt.Fprintf(&b, "queue_wait_p50_ms:%.2f\r\nqueue_wait_p99_ms:%.2f\r\nqueue_wait_max_ms:%.2f\r\n",
+			ms(stats.QueueWait.P50), ms(stats.QueueWait.P99), ms(stats.QueueWait.Max))
+		fmt.Fprintf(&b, "checkpoints:%d\r\nforced_checkpoints:%d\r\ncheckpoint_p99_ms:%.2f\r\ncheckpoint_max_ms:%.2f\r\nwal_bytes:%d\r\n",
+			stats.Checkpoints, stats.ForcedCheckpoints, ms(stats.Checkpoint.P99), ms(stats.Checkpoint.Max), stats.WALBytes)
 	}
 	w.Bulk([]byte(b.String()))
 }

@@ -6,6 +6,8 @@ import (
 	"flag"
 	"log/slog"
 	"net"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -23,6 +25,8 @@ func main() {
 	compress := flag.Bool("compress", true, "compress values with zstd when that saves space")
 	cleanupEvery := flag.Duration("cleanup-interval", time.Second, "how often expired keys are removed from disk")
 	cleanupChunk := flag.Int("cleanup-chunk", 1000, "expired rows deleted per cleanup step")
+	checkpoint := flag.String("checkpoint", "inline", "WAL checkpointing: inline (SQLite default), background (experimental) or off (experiments only)")
+	pprofAddr := flag.String("pprof", "", "serve Go profiling endpoints on this address, e.g. 127.0.0.1:6060")
 	memory := flag.Bool("memory", false, "keep data in memory only (lost on exit)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -42,6 +46,7 @@ func main() {
 			Compress:        *compress,
 			CleanupInterval: *cleanupEvery,
 			CleanupChunk:    *cleanupChunk,
+			Checkpoint:      store.CheckpointMode(*checkpoint),
 		})
 		if err != nil {
 			log.Error("could not open database", "dir", *dataDir, "err", err)
@@ -51,6 +56,17 @@ func main() {
 		log.Info("using sharded SQLite store", "dir", *dataDir, "shards", s.NumShards(), "compress", *compress)
 	}
 	defer st.Close()
+
+	if *pprofAddr != "" {
+		// net/http/pprof registers /debug/pprof/ handlers: CPU and memory
+		// profiles that show where the server spends its time.
+		go func() {
+			log.Info("pprof listening", "addr", *pprofAddr)
+			if err := http.ListenAndServe(*pprofAddr, nil); err != nil {
+				log.Error("pprof server failed", "err", err)
+			}
+		}()
+	}
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
