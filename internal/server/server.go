@@ -1,0 +1,134 @@
+// Package server accepts client connections and runs their commands.
+package server
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+
+	"github.com/tanmay0922/blobkv/internal/resp"
+	"github.com/tanmay0922/blobkv/internal/store"
+)
+
+// Server speaks the Redis protocol on top of a Store.
+type Server struct {
+	store store.Store
+	log   *slog.Logger
+
+	mu        sync.Mutex
+	ln        net.Listener
+	conns     map[net.Conn]struct{}
+	closing   bool
+	closeOnce sync.Once
+	wg        sync.WaitGroup // one count per open connection
+}
+
+func New(st store.Store, log *slog.Logger) *Server {
+	return &Server{
+		store: st,
+		log:   log,
+		conns: make(map[net.Conn]struct{}),
+	}
+}
+
+// Serve accepts connections on ln until Close is called. Each connection is
+// handled in its own goroutine, so a slow client never blocks the others.
+func (s *Server) Serve(ln net.Listener) error {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		ln.Close()
+		return nil
+	}
+	s.ln = ln
+	s.mu.Unlock()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil // Close was called
+			}
+			return err
+		}
+		if !s.track(conn) {
+			conn.Close()
+			return nil
+		}
+		go s.handle(conn)
+	}
+}
+
+// Close stops accepting connections, closes the open ones and waits for
+// their goroutines to finish. It is safe to call more than once.
+func (s *Server) Close() error {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closing = true
+		if s.ln != nil {
+			s.ln.Close()
+		}
+		for c := range s.conns {
+			c.Close()
+		}
+		s.mu.Unlock()
+	})
+	s.wg.Wait()
+	return nil
+}
+
+func (s *Server) track(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) untrack(c net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+	s.wg.Done()
+}
+
+// handle runs the read → execute → reply loop for one client.
+func (s *Server) handle(conn net.Conn) {
+	defer s.untrack(conn)
+	defer conn.Close()
+
+	r := resp.NewReader(conn)
+	w := resp.NewWriter(conn)
+
+	for {
+		args, err := r.ReadCommand()
+		if err != nil {
+			if errors.Is(err, resp.ErrProtocol) {
+				w.Error("ERR " + err.Error())
+				w.Flush()
+			} else if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				s.log.Debug("connection read failed", "remote", conn.RemoteAddr(), "err", err)
+			}
+			return
+		}
+
+		quit := s.dispatch(w, args)
+
+		// Pipelining: a client may send many commands without waiting for
+		// replies. If more commands are already buffered, keep the replies
+		// in memory and send them together in one network write.
+		if quit || r.Buffered() == 0 {
+			if err := w.Flush(); err != nil {
+				return
+			}
+		}
+		if quit {
+			return
+		}
+	}
+}

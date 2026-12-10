@@ -1,0 +1,57 @@
+// Command blobkv is a small blob store that speaks the Redis protocol.
+package main
+
+import (
+	"context"
+	"flag"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/tanmay0922/blobkv/internal/server"
+	"github.com/tanmay0922/blobkv/internal/store"
+)
+
+func main() {
+	// Port 6380 rather than Redis's 6379, so blobkv can run next to a real Redis.
+	addr := flag.String("addr", "127.0.0.1:6380", "address to listen on")
+	debug := flag.Bool("debug", false, "enable debug logging")
+	flag.Parse()
+
+	level := slog.LevelInfo
+	if *debug {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+
+	st := store.NewMemory()
+	defer st.Close()
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Error("could not listen", "addr", *addr, "err", err)
+		os.Exit(1)
+	}
+
+	srv := server.New(st, log)
+
+	// On Ctrl-C or SIGTERM, shut down cleanly: stop accepting, close clients.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		log.Info("shutting down")
+		srv.Close()
+	}()
+
+	log.Info("blobkv listening", "addr", ln.Addr().String())
+	if err := srv.Serve(ln); err != nil {
+		log.Error("server stopped", "err", err)
+		srv.Close()
+		os.Exit(1)
+	}
+	srv.Close() // waits for open connections to finish closing
+	log.Info("bye")
+}
