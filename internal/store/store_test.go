@@ -14,14 +14,21 @@ func stores(t *testing.T) map[string]func(t *testing.T) Store {
 	return map[string]func(t *testing.T) Store{
 		"memory": func(t *testing.T) Store { return NewMemory() },
 		"sqlite": func(t *testing.T) Store {
-			s, err := OpenSQLite(filepath.Join(t.TempDir(), "test.db"), 0)
+			s, err := OpenSQLite(filepath.Join(t.TempDir(), "test.db"), Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			return s
 		},
 		"sharded": func(t *testing.T) Store {
-			s, err := OpenSharded(t.TempDir(), 8)
+			s, err := OpenSharded(t.TempDir(), 8, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		},
+		"sharded+zstd": func(t *testing.T) Store {
+			s, err := OpenSharded(t.TempDir(), 8, Options{Compress: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -138,7 +145,7 @@ func TestStoreConcurrent(t *testing.T) {
 func TestSQLitePersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "persist.db")
 
-	s, err := OpenSQLite(path, 0)
+	s, err := OpenSQLite(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +157,7 @@ func TestSQLitePersists(t *testing.T) {
 	}
 
 	// "Restart": open the same file again.
-	s, err = OpenSQLite(path, 0)
+	s, err = OpenSQLite(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +169,7 @@ func TestSQLitePersists(t *testing.T) {
 }
 
 func TestSQLiteLargeValue(t *testing.T) {
-	s, err := OpenSQLite(filepath.Join(t.TempDir(), "large.db"), 0)
+	s, err := OpenSQLite(filepath.Join(t.TempDir(), "large.db"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

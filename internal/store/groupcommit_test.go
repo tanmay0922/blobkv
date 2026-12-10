@@ -10,7 +10,7 @@ import (
 
 func openTestSQLite(t *testing.T, path string) *SQLite {
 	t.Helper()
-	s, err := OpenSQLite(path, 0)
+	s, err := OpenSQLite(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,8 @@ func TestGroupCommitBatchesConcurrentWrites(t *testing.T) {
 	}
 	wg.Wait()
 
-	batches, ops := s.WriteStats()
+	st := s.Stats()
+	batches, ops := st.WriteBatches, st.WriteOps
 	if ops != writers*perWriter {
 		t.Fatalf("ops = %d, want %d", ops, writers*perWriter)
 	}
@@ -147,7 +148,7 @@ func TestWritesAfterCloseFail(t *testing.T) {
 }
 
 func BenchmarkSQLiteSetParallel(b *testing.B) {
-	s, err := OpenSQLite(filepath.Join(b.TempDir(), "bench.db"), 0)
+	s, err := OpenSQLite(filepath.Join(b.TempDir(), "bench.db"), Options{})
 	if err != nil {
 		b.Fatal(err)
 	}

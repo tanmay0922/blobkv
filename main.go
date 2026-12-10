@@ -19,6 +19,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:6380", "address to listen on")
 	dataDir := flag.String("data", "data", "directory for the shard database files")
 	shards := flag.Int("shards", 16, "number of SQLite shard files (fixed once data is written)")
+	compress := flag.Bool("compress", true, "compress values with zstd when that saves space")
 	memory := flag.Bool("memory", false, "keep data in memory only (lost on exit)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -34,13 +35,13 @@ func main() {
 		st = store.NewMemory()
 		log.Info("using in-memory store")
 	} else {
-		s, err := store.OpenSharded(*dataDir, *shards)
+		s, err := store.OpenSharded(*dataDir, *shards, store.Options{Compress: *compress})
 		if err != nil {
 			log.Error("could not open database", "dir", *dataDir, "err", err)
 			os.Exit(1)
 		}
 		st = s
-		log.Info("using sharded SQLite store", "dir", *dataDir, "shards", s.NumShards())
+		log.Info("using sharded SQLite store", "dir", *dataDir, "shards", s.NumShards(), "compress", *compress)
 	}
 	defer st.Close()
 

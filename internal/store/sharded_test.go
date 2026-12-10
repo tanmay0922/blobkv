@@ -10,7 +10,7 @@ import (
 
 func TestShardedSpreadsKeysAcrossFiles(t *testing.T) {
 	dir := t.TempDir()
-	s, err := OpenSharded(dir, 4)
+	s, err := OpenSharded(dir, 4, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestShardedSpreadsKeysAcrossFiles(t *testing.T) {
 	s.Close()
 
 	// The data survives a restart with the same shard count.
-	s, err = OpenSharded(dir, 4)
+	s, err = OpenSharded(dir, 4, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,13 +67,13 @@ func testKeysWithPrefix(prefix string, n int) []string {
 
 func TestShardedRefusesDifferentShardCount(t *testing.T) {
 	dir := t.TempDir()
-	s, err := OpenSharded(dir, 4)
+	s, err := OpenSharded(dir, 4, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
 
-	_, err = OpenSharded(dir, 8)
+	_, err = OpenSharded(dir, 8, Options{})
 	if err == nil || !strings.Contains(err.Error(), "written with 4 shards") {
 		t.Fatalf("expected a shard count mismatch error, got %v", err)
 	}
@@ -85,7 +85,7 @@ func TestShardedRefusesUnknownDatabaseFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "blobkv.db"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := OpenSharded(dir, 4)
+	_, err := OpenSharded(dir, 4, Options{})
 	if err == nil || !strings.Contains(err.Error(), "no meta.json") {
 		t.Fatalf("expected an error about existing files, got %v", err)
 	}
@@ -93,7 +93,7 @@ func TestShardedRefusesUnknownDatabaseFiles(t *testing.T) {
 
 func TestShardedRejectsBadShardCount(t *testing.T) {
 	for _, n := range []int{0, -1, MaxShards + 1} {
-		if _, err := OpenSharded(t.TempDir(), n); err == nil {
+		if _, err := OpenSharded(t.TempDir(), n, Options{}); err == nil {
 			t.Errorf("OpenSharded with %d shards: expected an error", n)
 		}
 	}

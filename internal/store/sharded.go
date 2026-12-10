@@ -35,8 +35,9 @@ type layout struct {
 
 const layoutVersion = 1
 
-// OpenSharded opens (or creates) n shard files in dir.
-func OpenSharded(dir string, n int) (*Sharded, error) {
+// OpenSharded opens (or creates) n shard files in dir. opts.Readers is
+// ignored: reader connections are shared out between the shards.
+func OpenSharded(dir string, n int, opts Options) (*Sharded, error) {
 	if n < 1 || n > MaxShards {
 		return nil, fmt.Errorf("shard count must be between 1 and %d, got %d", MaxShards, n)
 	}
@@ -49,11 +50,11 @@ func OpenSharded(dir string, n int) (*Sharded, error) {
 
 	// Share reader connections out between shards, so 16 shards don't open
 	// 16 × NumCPU connections. Every shard keeps at least 2.
-	readers := min(runtime.NumCPU(), max(2, 2*runtime.NumCPU()/n))
+	opts.Readers = min(runtime.NumCPU(), max(2, 2*runtime.NumCPU()/n))
 
 	s := &Sharded{shards: make([]*SQLite, 0, n)}
 	for i := 0; i < n; i++ {
-		shard, err := OpenSQLite(shardPath(dir, i), readers)
+		shard, err := OpenSQLite(shardPath(dir, i), opts)
 		if err != nil {
 			s.Close()
 			return nil, fmt.Errorf("open shard %d: %w", i, err)
@@ -153,14 +154,13 @@ func (s *Sharded) groupByShard(keys []string) map[int][]string {
 	return groups
 }
 
-// WriteStats adds up the write statistics of all shards.
-func (s *Sharded) WriteStats() (batches, ops int64) {
+// Stats adds up the counters of all shards.
+func (s *Sharded) Stats() Stats {
+	var total Stats
 	for _, shard := range s.shards {
-		b, o := shard.WriteStats()
-		batches += b
-		ops += o
+		total = total.add(shard.Stats())
 	}
-	return batches, ops
+	return total
 }
 
 // NumShards reports how many shards the store has.

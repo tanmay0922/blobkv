@@ -26,11 +26,21 @@ type Store interface {
 	Close() error
 }
 
-// WriteStatser is implemented by stores that batch writes (group commit).
-// batches is the number of transactions committed; ops is the number of
-// writes inside them, so ops/batches is the average batch size.
-type WriteStatser interface {
-	WriteStats() (batches, ops int64)
+// Stats are counters a store keeps since it was opened.
+type Stats struct {
+	WriteOps     int64 // writes committed (SET and DEL)
+	WriteBatches int64 // transactions used for them: WriteOps/WriteBatches is the avg batch size
+	BytesIn      int64 // value bytes received by SET
+	BytesStored  int64 // value bytes written after compression
+}
+
+func (a Stats) add(b Stats) Stats {
+	return Stats{a.WriteOps + b.WriteOps, a.WriteBatches + b.WriteBatches, a.BytesIn + b.BytesIn, a.BytesStored + b.BytesStored}
+}
+
+// Statser is implemented by stores that keep Stats.
+type Statser interface {
+	Stats() Stats
 }
 
 // Memory is a Store that keeps everything in a Go map. Data is lost when the

@@ -28,6 +28,7 @@ Flags:
 | `-addr` | `127.0.0.1:6380` | address to listen on |
 | `-data` | `data` | directory for the shard files |
 | `-shards` | `16` | number of SQLite shard files (fixed once data is written) |
+| `-compress` | `true` | compress values with zstd when that saves space |
 | `-memory` | off | keep data in memory only (lost on exit) |
 | `-debug` | off | debug logging |
 
@@ -105,6 +106,21 @@ acknowledged only after its batch commits, so a successful `SET` is visible to e
 `GET`. A multi-key `DEL` runs inside a savepoint, so it stays all-or-nothing within its shard.
 `INFO` shows `write_ops`, `write_batches` and `avg_batch_size`.
 
+### Compression
+
+Values of 512 bytes or more are compressed with [zstd](https://github.com/klauspost/compress)
+(pure Go, level ≈ 3). If compression would save less than 1/8 of the size (random or
+already-compressed data such as images), the value is stored raw instead.
+
+- **Compression runs in the client's goroutine, not the shard writer**, so it uses all CPU
+  cores at once; the single writer per shard only does SQLite work. Decompression likewise
+  runs in the reading goroutine.
+- **Every row records its own encoding** (`enc`: 0 = raw, 1 = zstd, plus `raw_size`), so
+  compression can be switched on or off at any time and old data stays readable. Databases
+  from before this column existed are upgraded in place with `ALTER TABLE`.
+- Decompression output is capped at 256 MiB, to refuse "zip bombs".
+- `INFO` shows `bytes_in`, `bytes_stored` and `compression_ratio`.
+
 ### Storage (SQLite, per shard)
 
 - One table, `blobs(key BLOB PRIMARY KEY, data BLOB, created_at, updated_at)`.
@@ -123,14 +139,43 @@ acknowledged only after its batch commits, so a successful `SET` is visible to e
 - [x] **2. SQLite storage**: data survives restarts (WAL mode)
 - [x] **3. Sharding**: spread keys over N SQLite files with consistent hashing
 - [x] **4. Group commit**: one writer per shard, batching many writes into one transaction
-- [ ] **5. Compression**: zstd
+- [x] **5. Compression**: zstd
 - [ ] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
-- [ ] **7. Benchmarks**: 1 shard vs. many, with charts
+- [ ] **7. Benchmarks**: 1 shard vs. many, with charts; investigate p99 spikes
 - [ ] **8. Cluster mode**: hash slots and `MOVED` redirects across nodes
 
 ## Benchmarks
 
-Apple M5 MacBook Air (10 cores), `redis-benchmark`, server and client on the same machine.
+Apple M5 MacBook Air (10 cores), server and client on the same machine.
+
+`cmd/loadgen` sends **realistic JSON chart layouts** (studies, drawings, random prices and
+timestamps) through the standard [go-redis](https://github.com/redis/go-redis) client.
+`redis-benchmark`'s `xxxx…` payload compresses ~1000× and would make compression look far
+better than it is.
+
+```sh
+go run ./cmd/loadgen -clients 64 -n 30000 -size 65536 -writes 0.5
+```
+
+### Step 5: compression (16 shards, 64 clients, ~67 KB JSON, loadgen)
+
+| Workload | Compression | SET/s | SET p50 / p99 | GET/s | GET p50 / p99 |
+|---|---|---|---|---|---|
+| SET only | off | 12,084 | 2.70 / 22.9 ms | | |
+| SET only | **zstd** | **19,212** | **2.20 / 15.4 ms** | | |
+| 50/50 | off | 9,017 | 3.20 / 27.9 ms | 9,171 | 0.41 / 4.6 ms |
+| 50/50 | **zstd** | **12,693** | **2.19 / 16.6 ms** | **12,931** | 0.90 / 9.0 ms |
+
+- Realistic JSON compresses **5.2×** (Zerodha reported ~11× on their production data).
+- **Write throughput +59%**, p99 write latency −33%: about 5× fewer bytes go through the WAL
+  and checkpoints.
+- **Disk: 1.5 GB → 263 MB** for the same data.
+- GET latency per request rises (decompression costs ~38 µs per 64 KB), but total GET
+  throughput still goes up because less data competes for the disk and page cache.
+- One shard with compression (13,496 SET/s) beats 16 shards without it (12,084).
+- Micro-benchmarks: compress ~840 MB/s, decompress ~1.76 GB/s per core.
+
+The following earlier steps used `redis-benchmark`:
 
 ### Step 4: group commit (64 parallel clients, SET only)
 

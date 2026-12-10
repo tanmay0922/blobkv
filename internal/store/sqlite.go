@@ -39,9 +39,10 @@ var ErrClosed = errors.New("store is closed")
 // arrives when the writer is idle is committed immediately, so batching adds
 // no delay when the server is quiet and helps most when it is busy.
 type SQLite struct {
-	path    string
-	writer  *sql.DB
-	readers *sql.DB
+	path     string
+	compress bool
+	writer   *sql.DB
+	readers  *sql.DB
 
 	setStmt *sql.Stmt
 	delStmt *sql.Stmt
@@ -51,15 +52,27 @@ type SQLite struct {
 	closed    bool
 	writerEnd chan struct{} // closed when the writer goroutine exits
 
-	batches  atomic.Int64
-	writeOps atomic.Int64
+	batches     atomic.Int64
+	writeOps    atomic.Int64
+	bytesIn     atomic.Int64 // value bytes received by SET
+	bytesStored atomic.Int64 // value bytes written to disk after compression
+}
+
+// Options configures a SQLite store.
+type Options struct {
+	// Readers is the number of parallel read connections (0 = one per core).
+	Readers int
+	// Compress stores values compressed with zstd when that saves space.
+	Compress bool
 }
 
 // writeOp is one write waiting in the queue.
 type writeOp struct {
 	set   bool     // true: SET key = value; false: DEL keys
 	keys  []string // one key for a SET, one or more for a DEL
-	value []byte
+	value []byte   // as stored: possibly compressed
+	enc   int      // encRaw or encZstd
+	size  int      // original (uncompressed) length
 
 	deleted int        // DEL result: how many keys existed
 	done    chan error // receives the outcome once the batch commits
@@ -102,22 +115,32 @@ CREATE TABLE IF NOT EXISTS blobs (
 	key        BLOB PRIMARY KEY,  -- BLOB, not TEXT: Redis keys can be any bytes
 	data       BLOB,
 	created_at INTEGER NOT NULL,  -- Unix time in milliseconds
-	updated_at INTEGER NOT NULL
+	updated_at INTEGER NOT NULL,
+	enc        INTEGER NOT NULL DEFAULT 0,  -- 0 = raw, 1 = zstd
+	raw_size   INTEGER                      -- length before compression
 );`
 
-// OpenSQLite opens (or creates) the database file at path, with up to
-// readers parallel read connections (0 means one per CPU core).
-func OpenSQLite(path string, readers int) (*SQLite, error) {
+// Columns added after the first version of the table. Databases created
+// earlier are upgraded in place with ALTER TABLE; old rows get enc = 0
+// (raw) and raw_size = NULL, which is exactly right for them.
+var addedColumns = []struct{ name, def string }{
+	{"enc", "INTEGER NOT NULL DEFAULT 0"},
+	{"raw_size", "INTEGER"},
+}
+
+// OpenSQLite opens (or creates) the database file at path.
+func OpenSQLite(path string, opts Options) (*SQLite, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 
 	s := &SQLite{
 		path:      path,
+		compress:  opts.Compress,
 		queue:     make(chan *writeOp, queueSize),
 		writerEnd: make(chan struct{}),
 	}
-	if err := s.open(readers); err != nil {
+	if err := s.open(opts.Readers); err != nil {
 		s.closeDBs()
 		return nil, err
 	}
@@ -140,13 +163,18 @@ func (s *SQLite) open(readers int) error {
 	if _, err := s.writer.Exec(schema); err != nil {
 		return fmt.Errorf("open %s: %w", s.path, err)
 	}
+	if err := s.upgradeSchema(); err != nil {
+		return fmt.Errorf("upgrade %s: %w", s.path, err)
+	}
 
 	// Prepared statements are parsed by SQLite once and reused.
 	// "Upsert": insert a new row, or if the key exists, replace its data
 	// while keeping the original created_at.
 	s.setStmt, err = s.writer.Prepare(`
-		INSERT INTO blobs (key, data, created_at, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT (key) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`)
+		INSERT INTO blobs (key, data, enc, raw_size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET
+			data = excluded.data, enc = excluded.enc, raw_size = excluded.raw_size,
+			updated_at = excluded.updated_at`)
 	if err != nil {
 		return err
 	}
@@ -168,14 +196,53 @@ func (s *SQLite) open(readers int) error {
 	return nil
 }
 
+func (s *SQLite) upgradeSchema() error {
+	rows, err := s.writer.Query(`SELECT name FROM pragma_table_info('blobs')`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range addedColumns {
+		if !have[c.name] {
+			if _, err := s.writer.Exec(`ALTER TABLE blobs ADD COLUMN ` + c.name + ` ` + c.def); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *SQLite) Get(key string) ([]byte, bool, error) {
-	var data []byte
-	err := s.readers.QueryRow(`SELECT data FROM blobs WHERE key = ?`, []byte(key)).Scan(&data)
+	var (
+		data    []byte
+		enc     int
+		rawSize sql.NullInt64
+	)
+	err := s.readers.QueryRow(`SELECT data, enc, raw_size FROM blobs WHERE key = ?`, []byte(key)).
+		Scan(&data, &enc, &rawSize)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	// Decompression happens here, in the reading connection's goroutine,
+	// so many reads decompress in parallel.
+	data, err = decodeValue(data, enc, int(rawSize.Int64))
+	if err != nil {
+		return nil, false, fmt.Errorf("key %q: %w", key, err)
 	}
 	if data == nil {
 		data = []byte{} // an empty value is stored as NULL; it still exists
@@ -184,12 +251,23 @@ func (s *SQLite) Get(key string) ([]byte, bool, error) {
 }
 
 func (s *SQLite) Set(key string, value []byte) error {
-	// The value is read by the writer goroutine later, so keep a private
-	// copy in case the caller reuses its buffer.
-	v := make([]byte, len(value))
-	copy(v, value)
-	op := &writeOp{set: true, keys: []string{key}, value: v}
-	return s.submit(op)
+	// Compress here, in the caller's goroutine, not in the writer: the
+	// writer is one goroutine per shard, but there is one caller goroutine
+	// per client connection, so compression runs on all CPU cores at once.
+	stored, enc := encodeValue(value, s.compress)
+	if enc == encRaw {
+		// The writer reads the value later, so keep a private copy in
+		// case the caller reuses its buffer. (Compressed output is
+		// already a fresh buffer.)
+		stored = append([]byte(nil), value...)
+	}
+	op := &writeOp{set: true, keys: []string{key}, value: stored, enc: enc, size: len(value)}
+	if err := s.submit(op); err != nil {
+		return err
+	}
+	s.bytesIn.Add(int64(len(value)))
+	s.bytesStored.Add(int64(len(stored)))
+	return nil
 }
 
 // Delete removes the keys in one transaction: either all of them are
@@ -293,7 +371,7 @@ func (s *SQLite) applyBatch(batch []*writeOp, errs []error) error {
 
 	for i, op := range batch {
 		if op.set {
-			_, errs[i] = setStmt.Exec([]byte(op.keys[0]), op.value, now, now)
+			_, errs[i] = setStmt.Exec([]byte(op.keys[0]), op.value, op.enc, op.size, now, now)
 			continue
 		}
 		// A DEL of several keys runs as one savepoint, so it stays
@@ -328,10 +406,14 @@ func (s *SQLite) applyDelete(tx *sql.Tx, delStmt *sql.Stmt, op *writeOp) error {
 	return nil
 }
 
-// WriteStats reports how many write transactions (batches) were committed
-// and how many writes they contained in total.
-func (s *SQLite) WriteStats() (batches, ops int64) {
-	return s.batches.Load(), s.writeOps.Load()
+// Stats reports write and compression counters since the store opened.
+func (s *SQLite) Stats() Stats {
+	return Stats{
+		WriteOps:     s.writeOps.Load(),
+		WriteBatches: s.batches.Load(),
+		BytesIn:      s.bytesIn.Load(),
+		BytesStored:  s.bytesStored.Load(),
+	}
 }
 
 // Close finishes the writes already queued, then closes the database. When

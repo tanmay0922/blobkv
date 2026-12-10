@@ -126,13 +126,19 @@ func cmdCommand(s *Server, w *resp.Writer, args [][]byte) {
 func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {
 	var b strings.Builder
 	b.WriteString("# Server\r\nserver:blobkv\r\n")
-	if ws, ok := s.store.(store.WriteStatser); ok {
-		batches, ops := ws.WriteStats()
-		avg := 0.0
-		if batches > 0 {
-			avg = float64(ops) / float64(batches)
+	if st, ok := s.store.(store.Statser); ok {
+		stats := st.Stats()
+		avgBatch, ratio := 0.0, 0.0
+		if stats.WriteBatches > 0 {
+			avgBatch = float64(stats.WriteOps) / float64(stats.WriteBatches)
 		}
-		fmt.Fprintf(&b, "\r\n# Writes\r\nwrite_ops:%d\r\nwrite_batches:%d\r\navg_batch_size:%.2f\r\n", ops, batches, avg)
+		if stats.BytesStored > 0 {
+			ratio = float64(stats.BytesIn) / float64(stats.BytesStored)
+		}
+		fmt.Fprintf(&b, "\r\n# Writes\r\nwrite_ops:%d\r\nwrite_batches:%d\r\navg_batch_size:%.2f\r\n",
+			stats.WriteOps, stats.WriteBatches, avgBatch)
+		fmt.Fprintf(&b, "\r\n# Compression\r\nbytes_in:%d\r\nbytes_stored:%d\r\ncompression_ratio:%.2f\r\n",
+			stats.BytesIn, stats.BytesStored, ratio)
 	}
 	w.Bulk([]byte(b.String()))
 }
