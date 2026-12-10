@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/tanmay0922/blobkv/internal/resp"
+	"github.com/tanmay0922/blobkv/internal/store"
 )
 
 // command describes one supported command.
@@ -24,6 +25,7 @@ var commands = map[string]command{
 	"DEL":     {-2, cmdDel},
 	"EXISTS":  {-2, cmdExists},
 	"COMMAND": {-1, cmdCommand},
+	"INFO":    {-1, cmdInfo},
 }
 
 // dispatch looks up and runs one command. It returns true when the client
@@ -118,6 +120,21 @@ func cmdExists(s *Server, w *resp.Writer, args [][]byte) {
 // command hints. An empty list tells it we have no docs to offer.
 func cmdCommand(s *Server, w *resp.Writer, args [][]byte) {
 	w.ArrayHeader(0)
+}
+
+// INFO [section]: server statistics as "field:value" lines, like Redis.
+func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {
+	var b strings.Builder
+	b.WriteString("# Server\r\nserver:blobkv\r\n")
+	if ws, ok := s.store.(store.WriteStatser); ok {
+		batches, ops := ws.WriteStats()
+		avg := 0.0
+		if batches > 0 {
+			avg = float64(ops) / float64(batches)
+		}
+		fmt.Fprintf(&b, "\r\n# Writes\r\nwrite_ops:%d\r\nwrite_batches:%d\r\navg_batch_size:%.2f\r\n", ops, batches, avg)
+	}
+	w.Bulk([]byte(b.String()))
 }
 
 func (s *Server) storeError(w *resp.Writer, err error) {

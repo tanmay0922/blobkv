@@ -47,6 +47,7 @@ sqlite3 data/shard-000.db "SELECT CAST(key AS TEXT), length(data) FROM blobs"
 | `GET key` | the value, or nil |
 | `DEL key [key ...]` | number of keys removed |
 | `EXISTS key [key ...]` | number of keys that exist |
+| `INFO` | server statistics, including group-commit batch sizes |
 | `QUIT` | `OK`, then closes the connection |
 
 Values are binary-safe: any bytes, up to 64 MiB.
@@ -88,6 +89,22 @@ a shard moves only the keys the new shard needs (measured on 100,000 keys):
 keys are never looked up in the wrong file. A multi-key `DEL` is atomic per shard, not across
 shards (the same rule Redis Cluster has across slots).
 
+### Group commit
+
+Each shard has one writer goroutine. `SET` and `DEL` go into a bounded queue; the writer
+takes everything that is waiting (up to 256 writes or 32 MiB) and commits it as **one
+transaction**, then wakes every caller in the batch.
+
+```
+callers ─▶ [ queue: SET SET DEL SET … ] ─▶ writer: BEGIN; SET; SET; DEL; SET; COMMIT ─▶ reply to all
+```
+
+No timer is involved: batches form while the previous commit is running, so an idle server
+commits a lone write immediately and a busy one batches automatically. A write is
+acknowledged only after its batch commits, so a successful `SET` is visible to every later
+`GET`. A multi-key `DEL` runs inside a savepoint, so it stays all-or-nothing within its shard.
+`INFO` shows `write_ops`, `write_batches` and `avg_batch_size`.
+
 ### Storage (SQLite, per shard)
 
 - One table, `blobs(key BLOB PRIMARY KEY, data BLOB, created_at, updated_at)`.
@@ -105,7 +122,7 @@ shards (the same rule Redis Cluster has across slots).
 - [x] **1. Redis protocol server**: RESP parsing, core commands, pipelining, graceful shutdown (in-memory store)
 - [x] **2. SQLite storage**: data survives restarts (WAL mode)
 - [x] **3. Sharding**: spread keys over N SQLite files with consistent hashing
-- [ ] **4. Group commit**: one writer per shard, batching many writes into one transaction
+- [x] **4. Group commit**: one writer per shard, batching many writes into one transaction
 - [ ] **5. Compression**: zstd
 - [ ] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
 - [ ] **7. Benchmarks**: 1 shard vs. many, with charts
@@ -114,6 +131,29 @@ shards (the same rule Redis Cluster has across slots).
 ## Benchmarks
 
 Apple M5 MacBook Air (10 cores), `redis-benchmark`, server and client on the same machine.
+
+### Step 4: group commit (64 parallel clients, SET only)
+
+Step 3 and step 4 binaries benchmarked back to back:
+
+| Shards | Value | Step 3 SET/s | Step 4 SET/s | Change | Avg batch |
+|---|---|---|---|---|---|
+| 1 | 3 B | 40,363 | **96,946** | **2.4×** | 15.1 |
+| 1 | 64 KB | 6,228 | 7,673 | +23% | 32.0 |
+| 16 | 3 B | 98,377 | 105,988 | +8% | 1.3 |
+| 16 | 64 KB | 12,474 | 15,167 | +22% | 1.7 |
+
+What this shows:
+
+- **Small writes, one shard: 2.4×.** The cost of a commit dominates, so sharing it across
+  ~15 writes pays off. Group commit alone reaches what 16 shards did.
+- **16 shards: batches stay tiny** (64 clients ÷ 16 shards ≈ 4 waiting per shard, and the
+  writers keep up), so there is little to batch. Gains are within run-to-run noise.
+- **64 KB writes gain little anywhere.** At ~15,000 × 64 KB ≈ 1 GB/s, the cost is writing the
+  bytes themselves (to the WAL and again at checkpoint), not the commits. Batching can't
+  shrink bytes; **compression (step 5) can.**
+- With `synchronous=FULL`, or disks with slower flushes than a MacBook's SSD, each commit
+  costs far more, and group commit matters much more.
 
 ### Step 3: sharding (64 parallel clients)
 

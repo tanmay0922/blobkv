@@ -153,6 +153,16 @@ func (s *Sharded) groupByShard(keys []string) map[int][]string {
 	return groups
 }
 
+// WriteStats adds up the write statistics of all shards.
+func (s *Sharded) WriteStats() (batches, ops int64) {
+	for _, shard := range s.shards {
+		b, o := shard.WriteStats()
+		batches += b
+		ops += o
+	}
+	return batches, ops
+}
+
 // NumShards reports how many shards the store has.
 func (s *Sharded) NumShards() int { return len(s.shards) }
 
