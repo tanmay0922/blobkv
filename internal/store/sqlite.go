@@ -23,8 +23,8 @@ import (
 //   - readers: several read-only connections, which in WAL mode can all read
 //     at the same time as the writer is writing.
 //
-// That single writer is the bottleneck that sharding (step 3) and group
-// commit (step 4) will attack.
+// That single writer is the bottleneck: Sharded (step 3) runs many SQLite
+// files side by side, and group commit (step 4) will batch writes.
 type SQLite struct {
 	path    string
 	writer  *sql.DB
@@ -57,8 +57,9 @@ CREATE TABLE IF NOT EXISTS blobs (
 	updated_at INTEGER NOT NULL
 );`
 
-// OpenSQLite opens (or creates) the database file at path.
-func OpenSQLite(path string) (*SQLite, error) {
+// OpenSQLite opens (or creates) the database file at path, with up to
+// readers parallel read connections (0 means one per CPU core).
+func OpenSQLite(path string, readers int) (*SQLite, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
@@ -78,17 +79,19 @@ func OpenSQLite(path string) (*SQLite, error) {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 
-	readers, err := sql.Open("sqlite", path+"?"+readerPragmas)
+	readPool, err := sql.Open("sqlite", path+"?"+readerPragmas)
 	if err != nil {
 		writer.Close()
 		return nil, err
 	}
-	n := runtime.NumCPU()
-	readers.SetMaxOpenConns(n)
-	readers.SetMaxIdleConns(n)
-	readers.SetConnMaxIdleTime(0)
+	if readers <= 0 {
+		readers = runtime.NumCPU()
+	}
+	readPool.SetMaxOpenConns(readers)
+	readPool.SetMaxIdleConns(readers)
+	readPool.SetConnMaxIdleTime(0)
 
-	return &SQLite{path: path, writer: writer, readers: readers}, nil
+	return &SQLite{path: path, writer: writer, readers: readPool}, nil
 }
 
 func (s *SQLite) Get(key string) ([]byte, bool, error) {

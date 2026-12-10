@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/tanmay0922/blobkv/internal/server"
@@ -18,7 +17,8 @@ import (
 func main() {
 	// Port 6380 rather than Redis's 6379, so blobkv can run next to a real Redis.
 	addr := flag.String("addr", "127.0.0.1:6380", "address to listen on")
-	dataDir := flag.String("data", "data", "directory for the database file")
+	dataDir := flag.String("data", "data", "directory for the shard database files")
+	shards := flag.Int("shards", 16, "number of SQLite shard files (fixed once data is written)")
 	memory := flag.Bool("memory", false, "keep data in memory only (lost on exit)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -34,14 +34,13 @@ func main() {
 		st = store.NewMemory()
 		log.Info("using in-memory store")
 	} else {
-		path := filepath.Join(*dataDir, "blobkv.db")
-		s, err := store.OpenSQLite(path)
+		s, err := store.OpenSharded(*dataDir, *shards)
 		if err != nil {
-			log.Error("could not open database", "path", path, "err", err)
+			log.Error("could not open database", "dir", *dataDir, "err", err)
 			os.Exit(1)
 		}
 		st = s
-		log.Info("using SQLite store", "path", path)
+		log.Info("using sharded SQLite store", "dir", *dataDir, "shards", s.NumShards())
 	}
 	defer st.Close()
 
