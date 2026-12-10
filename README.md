@@ -15,13 +15,26 @@ independent implementation written from scratch as a learning project.
 
 ```sh
 go build -o blobkv .
-./blobkv                     # listens on 127.0.0.1:6380
+./blobkv                     # listens on 127.0.0.1:6380, stores data in ./data/blobkv.db
 
 redis-cli -p 6380 SET name tanmay   # OK
 redis-cli -p 6380 GET name          # "tanmay"
 ```
 
-Flags: `-addr host:port` (default `127.0.0.1:6380`), `-debug`.
+Flags:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-addr` | `127.0.0.1:6380` | address to listen on |
+| `-data` | `data` | directory for the database file |
+| `-memory` | off | keep data in memory only (lost on exit) |
+| `-debug` | off | debug logging |
+
+You can inspect the data with the standard `sqlite3` tool:
+
+```sh
+sqlite3 data/blobkv.db "SELECT CAST(key AS TEXT), length(data) FROM blobs"
+```
 
 ## Supported commands
 
@@ -48,12 +61,24 @@ client ──TCP──▶ resp.Reader ──▶ dispatch ──▶ store.Store �
 |---|---|
 | `internal/resp` | Reads commands and writes replies in RESP, the Redis wire format |
 | `internal/server` | Accepts connections (one goroutine each), runs commands, supports pipelining |
-| `internal/store` | The `Store` interface and its implementations |
+| `internal/store` | The `Store` interface: `Memory` (a Go map) and `SQLite` |
+
+### Storage (SQLite)
+
+- One table, `blobs(key BLOB PRIMARY KEY, data BLOB, created_at, updated_at)`.
+- **WAL mode** with `synchronous=NORMAL`: commits are appended to a write-ahead log and
+  merged into the main file later. The database can never be corrupted, but a power cut may
+  lose the last few commits, an acceptable trade-off for non-critical blobs.
+- **One writer connection, many reader connections.** SQLite allows only one writer at a
+  time, so writes queue in Go instead of failing with "database is locked", while reads run
+  in parallel. This single writer is the bottleneck that steps 3 and 4 remove.
+- Uses [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite), a pure-Go SQLite, so
+  the build needs no C compiler and produces one static binary.
 
 ## Roadmap
 
 - [x] **1. Redis protocol server**: RESP parsing, core commands, pipelining, graceful shutdown (in-memory store)
-- [ ] **2. SQLite storage**: data survives restarts (WAL mode)
+- [x] **2. SQLite storage**: data survives restarts (WAL mode)
 - [ ] **3. Sharding**: spread keys over N SQLite files with consistent hashing
 - [ ] **4. Group commit**: one writer per shard, batching many writes into one transaction
 - [ ] **5. Compression**: zstd
@@ -63,16 +88,23 @@ client ──TCP──▶ resp.Reader ──▶ dispatch ──▶ store.Store �
 
 ## Benchmarks
 
-Step 1 (in-memory, Apple M5 MacBook Air, `redis-benchmark -n 100000 -c 50`), server and
-client on the same machine:
+Apple M5 MacBook Air, `redis-benchmark -c 50` (50 parallel clients), server and client on
+the same machine.
 
-| | Requests/s | p50 latency |
-|---|---|---|
-| SET | ~180,000 | 0.15 ms |
-| GET | ~188,000 | 0.15 ms |
-| SET, pipelined ×16 | ~2,100,000 | 0.21 ms |
+| Store | Value size | SET/s | SET p50 | GET/s | GET p50 |
+|---|---|---|---|---|---|
+| memory | 3 B | 173,010 | 0.15 ms | 174,825 | 0.16 ms |
+| SQLite, 1 file | 3 B | 44,248 | 0.72 ms | 147,710 | 0.19 ms |
+| memory | 64 KB | 65,574 | 0.37 ms | 96,618 | 0.18 ms |
+| SQLite, 1 file | 64 KB | **7,337** | **5.0 ms** | 50,378 | 0.72 ms |
 
-These measure the network and protocol layer only; storage costs arrive in step 2.
+Reads stay fast (parallel readers); **writes are the bottleneck**, because every SET waits
+its turn for the single writer and commits on its own. With 64 KB values, blobkv's single
+SQLite file lands close to the single-shard figure in Zerodha's post (7,740 SET/s).
+Sharding (step 3) and group commit (step 4) target exactly this.
+
+Pipelined, in-memory (`-P 16`): ~2.1 million requests/s, showing the protocol layer
+itself is not the limit.
 
 ## Development
 
