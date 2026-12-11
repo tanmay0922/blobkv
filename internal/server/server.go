@@ -8,14 +8,16 @@ import (
 	"net"
 	"sync"
 
+	"github.com/tanmay0922/blobkv/internal/cluster"
 	"github.com/tanmay0922/blobkv/internal/resp"
 	"github.com/tanmay0922/blobkv/internal/store"
 )
 
 // Server speaks the Redis protocol on top of a Store.
 type Server struct {
-	store store.Store
-	log   *slog.Logger
+	store   store.Store
+	log     *slog.Logger
+	cluster *cluster.Config // nil when not running as part of a cluster
 
 	mu        sync.Mutex
 	ln        net.Listener
@@ -23,6 +25,13 @@ type Server struct {
 	closing   bool
 	closeOnce sync.Once
 	wg        sync.WaitGroup // one count per open connection
+}
+
+// WithCluster makes the server one node of a cluster: it serves only keys
+// in its own slots and redirects clients for the rest. Call before Serve.
+func (s *Server) WithCluster(c *cluster.Config) *Server {
+	s.cluster = c
+	return s
 }
 
 func New(st store.Store, log *slog.Logger) *Server {

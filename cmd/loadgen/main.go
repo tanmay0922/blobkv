@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,11 +29,17 @@ func main() {
 	size := flag.Int("size", 64<<10, "approximate value size in bytes")
 	writes := flag.Float64("writes", 1.0, "fraction of requests that are SET (rest are GET)")
 	keyspace := flag.Int("keys", 20000, "number of distinct keys")
+	clusterMode := flag.Bool("cluster", false, "treat -addr as a seed node of a cluster (comma-separated for several)")
 	jsonOut := flag.Bool("json", false, "print one JSON object with the results instead of text")
 	flag.Parse()
 
 	ctx := context.Background()
-	rdb := redis.NewClient(&redis.Options{Addr: *addr, PoolSize: *clients, Protocol: 2})
+	var rdb redis.UniversalClient
+	if *clusterMode {
+		rdb = redis.NewClusterClient(&redis.ClusterOptions{Addrs: strings.Split(*addr, ","), PoolSize: *clients, Protocol: 2})
+	} else {
+		rdb = redis.NewClient(&redis.Options{Addr: *addr, PoolSize: *clients, Protocol: 2})
+	}
 	defer rdb.Close()
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		fmt.Fprintln(os.Stderr, "cannot reach server:", err)

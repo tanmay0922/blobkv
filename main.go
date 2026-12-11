@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tanmay0922/blobkv/internal/cluster"
 	"github.com/tanmay0922/blobkv/internal/server"
 	"github.com/tanmay0922/blobkv/internal/store"
 )
@@ -27,6 +29,8 @@ func main() {
 	cleanupChunk := flag.Int("cleanup-chunk", 1000, "expired rows deleted per cleanup step")
 	checkpoint := flag.String("checkpoint", "inline", "WAL checkpointing: inline (SQLite default), background (experimental) or off (experiments only)")
 	pprofAddr := flag.String("pprof", "", "serve Go profiling endpoints on this address, e.g. 127.0.0.1:6060")
+	clusterSpec := flag.String("cluster", "", "run as one node of a cluster: slot map like 127.0.0.1:7001=0-5460,127.0.0.1:7002=5461-10922,127.0.0.1:7003=10923-16383")
+	clusterSelf := flag.String("cluster-self", "", "this node's address in the slot map (default: -addr)")
 	memory := flag.Bool("memory", false, "keep data in memory only (lost on exit)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -75,6 +79,19 @@ func main() {
 	}
 
 	srv := server.New(st, log)
+	if *clusterSpec != "" {
+		self := *clusterSelf
+		if self == "" {
+			self = *addr
+		}
+		c, err := cluster.Parse(*clusterSpec, self)
+		if err != nil {
+			log.Error("bad cluster configuration", "err", err)
+			os.Exit(1)
+		}
+		srv.WithCluster(c)
+		log.Info("cluster mode", "self", self, "slots", fmt.Sprintf("%d-%d", c.Me().Start, c.Me().End), "nodes", len(c.Nodes))
+	}
 
 	// On Ctrl-C or SIGTERM, shut down cleanly: stop accepting, close clients.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

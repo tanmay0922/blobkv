@@ -18,27 +18,44 @@ type command struct {
 	// means at least that many. GET key is 2; DEL key [key ...] is -2.
 	arity int
 	run   func(s *Server, w *resp.Writer, args [][]byte)
+	// keys says which arguments are keys, for cluster routing.
+	keys keySpec
 }
 
+// keySpec: arguments first..last are keys (last -1 = through the end);
+// first 0 means the command has no keys.
+type keySpec struct{ first, last int }
+
+var (
+	noKeys   = keySpec{}
+	firstKey = keySpec{1, 1}
+	allKeys  = keySpec{1, -1}
+)
+
 var commands = map[string]command{
-	"PING":    {-1, cmdPing},
-	"ECHO":    {2, cmdEcho},
-	"SET":     {-3, cmdSet},
-	"SETEX":   {4, cmdSetEx(1000)},
-	"PSETEX":  {4, cmdSetEx(1)},
-	"GET":     {2, cmdGet},
-	"DEL":     {-2, cmdDel},
-	"EXISTS":  {-2, cmdExists},
-	"EXPIRE":  {-3, cmdExpire(1000, false)},
-	"PEXPIRE": {-3, cmdExpire(1, false)},
+	"PING":    {-1, cmdPing, noKeys},
+	"ECHO":    {2, cmdEcho, noKeys},
+	"SET":     {-3, cmdSet, firstKey},
+	"SETEX":   {4, cmdSetEx(1000), firstKey},
+	"PSETEX":  {4, cmdSetEx(1), firstKey},
+	"GET":     {2, cmdGet, firstKey},
+	"DEL":     {-2, cmdDel, allKeys},
+	"EXISTS":  {-2, cmdExists, allKeys},
+	"EXPIRE":  {-3, cmdExpire(1000, false), firstKey},
+	"PEXPIRE": {-3, cmdExpire(1, false), firstKey},
 	// EXPIREAT/PEXPIREAT take an absolute Unix time instead of a duration.
-	"EXPIREAT":  {-3, cmdExpire(1000, true)},
-	"PEXPIREAT": {-3, cmdExpire(1, true)},
-	"TTL":       {2, cmdTTL(1000)},
-	"PTTL":      {2, cmdTTL(1)},
-	"PERSIST":   {2, cmdPersist},
-	"COMMAND":   {-1, cmdCommand},
-	"INFO":      {-1, cmdInfo},
+	"EXPIREAT":  {-3, cmdExpire(1000, true), firstKey},
+	"PEXPIREAT": {-3, cmdExpire(1, true), firstKey},
+	"TTL":       {2, cmdTTL(1000), firstKey},
+	"PTTL":      {2, cmdTTL(1), firstKey},
+	"PERSIST":   {2, cmdPersist, firstKey},
+	"COMMAND":   {-1, cmdCommand, noKeys},
+	"INFO":      {-1, cmdInfo, noKeys},
+	"CLUSTER":   {-2, cmdCluster, noKeys},
+	// Cluster clients send these to choose replica reads; with no
+	// replicas they change nothing.
+	"READONLY":  {1, cmdOK, noKeys},
+	"READWRITE": {1, cmdOK, noKeys},
 }
 
 // dispatch looks up and runs one command. It returns true when the client
@@ -58,6 +75,9 @@ func (s *Server) dispatch(w *resp.Writer, args [][]byte) (quit bool) {
 	}
 	if (cmd.arity > 0 && len(args) != cmd.arity) || (cmd.arity < 0 && len(args) < -cmd.arity) {
 		w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", strings.ToLower(name)))
+		return false
+	}
+	if s.cluster != nil && cmd.keys.first > 0 && !s.routeHere(w, args, cmd.keys) {
 		return false
 	}
 
@@ -293,6 +313,7 @@ func cmdCommand(s *Server, w *resp.Writer, args [][]byte) {
 func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {
 	var b strings.Builder
 	b.WriteString("# Server\r\nserver:blobkv\r\n")
+	fmt.Fprintf(&b, "\r\n# Cluster\r\ncluster_enabled:%d\r\n", boolInt(s.cluster != nil))
 	if st, ok := s.store.(store.Statser); ok {
 		stats := st.Stats()
 		avgBatch, ratio := 0.0, 0.0

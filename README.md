@@ -32,6 +32,8 @@ Flags:
 | `-cleanup-interval` | `1s` | how often expired keys are removed from disk |
 | `-cleanup-chunk` | `1000` | expired rows deleted per cleanup step |
 | `-checkpoint` | `inline` | WAL checkpointing: `inline` (SQLite default), `background` (experimental), `off` (experiments only) |
+| `-cluster` | off | run as one node of a cluster, given the full slot map (see [Cluster mode](#cluster-mode)) |
+| `-cluster-self` | `-addr` | this node's address in the slot map |
 | `-pprof` | off | serve Go CPU/memory profiles, e.g. `127.0.0.1:6060` |
 | `-memory` | off | keep data in memory only (lost on exit) |
 | `-debug` | off | debug logging |
@@ -56,7 +58,9 @@ sqlite3 data/shard-000.db "SELECT CAST(key AS TEXT), length(data) FROM blobs"
 | `EXPIRE key s`, `PEXPIRE key ms`, `EXPIREAT key unix-s`, `PEXPIREAT key unix-ms` | 1 if set, 0 if the key doesn't exist; a past time deletes the key |
 | `TTL key`, `PTTL key` | seconds / ms left; -1 = no expiry, -2 = no such key |
 | `PERSIST key` | 1 if an expiry was removed, else 0 |
-| `INFO` | server statistics, including group-commit batch sizes |
+| `INFO` | server statistics: batching, compression, expiry, commit/queue latency, WAL |
+| `CLUSTER SLOTS \| NODES \| INFO \| MYID \| KEYSLOT key` | cluster map and slot lookup |
+| `READONLY`, `READWRITE` | `OK` (accepted for cluster clients) |
 | `QUIT` | `OK`, then closes the connection |
 
 Values are binary-safe: any bytes, up to 64 MiB.
@@ -72,6 +76,7 @@ client ──TCP──▶ resp.Reader ──▶ dispatch ──▶ store.Store �
 |---|---|
 | `internal/resp` | Reads commands and writes replies in RESP, the Redis wire format |
 | `internal/server` | Accepts connections (one goroutine each), runs commands, supports pipelining |
+| `internal/cluster` | Hash slots (CRC16 + hash tags) and the static slot map |
 | `internal/store` | The `Store` interface: `Memory` (a Go map), `SQLite` (one file) and `Sharded` (many files) |
 
 ### Sharding
@@ -158,6 +163,47 @@ spreads out as a small cost on throughput and p99. Smaller chunks trade more thr
 a lower worst case. (Zerodha hit the same problem: their p99 spiked to 30–50 ms until they
 moved cleanup into the writer and chunked it.)
 
+### Cluster mode
+
+blobkv speaks the [Redis Cluster](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/)
+protocol, so cluster-aware clients (go-redis `ClusterClient`, `redis-cli -c`, redis-py's
+`RedisCluster`) work unchanged.
+
+```sh
+SLOTS="127.0.0.1:7001=0-5460,127.0.0.1:7002=5461-10922,127.0.0.1:7003=10923-16383"
+./blobkv -addr 127.0.0.1:7001 -data data-1 -cluster "$SLOTS" &
+./blobkv -addr 127.0.0.1:7002 -data data-2 -cluster "$SLOTS" &
+./blobkv -addr 127.0.0.1:7003 -data data-3 -cluster "$SLOTS" &
+
+redis-cli -p 7001 SET foo bar      # MOVED 12182 127.0.0.1:7003
+redis-cli -c -p 7001 SET foo bar   # OK  (redis-cli follows the redirect)
+```
+
+Routing has two levels:
+
+```
+key ─▶ CRC16(key) % 16384 = slot ─▶ node that owns the slot      (which machine)
+                                 ─▶ ShardOf(key, 16) = shard     (which SQLite file on it)
+```
+
+- **Slots** use CRC-16/XMODEM with Redis's **hash tags**: in `{user1000}.following` only
+  `user1000` is hashed, so related keys share a slot. Slot values are tested against a real
+  Redis server's `CLUSTER KEYSLOT`.
+- A node asked for a key in another node's slot replies **`MOVED <slot> <host:port>`**;
+  clients retry there and update their map. **`CLUSTER SLOTS`** gives clients the whole map
+  in one request.
+- Multi-key commands (`DEL`, `EXISTS`) need all keys in one slot, else **`CROSSSLOT`**.
+- The slot map is **static**: every node gets the same `-cluster` value, which must cover
+  slots 0–16383 exactly once, and nodes refuse to start otherwise. There is no gossip,
+  replication or automatic failover, and moving slots between nodes is not supported
+  (Zerodha's Blobasaur makes the same trade-offs).
+- Tested with go-redis's `ClusterClient` against 3 in-process nodes: 600 keys, each found on
+  exactly the node that owns its slot (201 / 197 / 202 per node).
+
+On one laptop, 3 nodes share the same CPU, so throughput matches a single node (13.2k SET/s
+plus 13.4k GET/s in the 50/50 test, writes split 11,717 / 11,685 / 11,664). The point of the
+cluster is more machines: each node added brings its own CPU, disk and memory.
+
 ### Storage (SQLite, per shard)
 
 - One table, `blobs(key BLOB PRIMARY KEY, data BLOB, created_at, updated_at)`.
@@ -179,7 +225,7 @@ moved cleanup into the writer and chunked it.)
 - [x] **5. Compression**: zstd
 - [x] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
 - [x] **7. Benchmarks**: every step compared, charts, p99 investigation (checkpoints, GC, CPU profile)
-- [ ] **8. Cluster mode**: hash slots and `MOVED` redirects across nodes
+- [x] **8. Cluster mode**: hash slots, hash tags, `MOVED`/`CROSSSLOT`, `CLUSTER SLOTS`; works with standard cluster clients
 
 ## Benchmarks
 
