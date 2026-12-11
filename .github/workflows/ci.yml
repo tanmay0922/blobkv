@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "Not gofmt-formatted:"; echo "$unformatted"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: Tests (with race detector)
+        run: go test -race -count=1 ./...
+
+  cluster:
+    # Build the Docker image, start the 3-node cluster and talk to it with
+    # real Redis clients.
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install redis-cli
+        run: sudo apt-get update -q && sudo apt-get install -y -q redis-tools
+      - name: Start the cluster
+        run: docker compose -f deploy/docker-compose.yml up -d --build --wait
+      - name: Wait for all nodes
+        run: |
+          for p in 7001 7002 7003; do
+            for i in $(seq 30); do redis-cli -p $p PING 2>/dev/null | grep -q PONG && break; sleep 1; done
+            redis-cli -p $p PING
+          done
+      - name: Redirects and cluster commands
+        run: |
+          set -x
+          test "$(redis-cli -p 7001 SET foo bar)" = "MOVED 12182 127.0.0.1:7003"
+          test "$(redis-cli -c -p 7001 SET foo bar)" = "OK"
+          test "$(redis-cli -c -p 7002 GET foo)" = "bar"
+          test "$(redis-cli -p 7003 EXISTS foo)" = "1"
+          test "$(redis-cli -c -p 7001 SET session x EX 100)" = "OK"
+          test "$(redis-cli -c -p 7001 TTL session)" -gt 98
+          redis-cli -p 7001 CLUSTER NODES
+          test "$(redis-cli -p 7001 CLUSTER NODES | wc -l)" = "3"
+      - name: Load test through go-redis's cluster client
+        run: go run ./cmd/loadgen -cluster -addr 127.0.0.1:7001 -n 5000 -size 16384 -writes 0.5
+      - name: Data survives a restart
+        run: |
+          docker compose -f deploy/docker-compose.yml restart
+          for p in 7001 7002 7003; do
+            for i in $(seq 30); do redis-cli -p $p PING 2>/dev/null | grep -q PONG && break; sleep 1; done
+          done
+          test "$(redis-cli -c -p 7001 GET foo)" = "bar"
+      - name: Logs
+        if: always()
+        run: docker compose -f deploy/docker-compose.yml logs

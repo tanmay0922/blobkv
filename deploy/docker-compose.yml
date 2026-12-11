@@ -1,0 +1,34 @@
+# A 3-node blobkv cluster for local development.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   redis-cli -c -p 7001 SET foo bar
+#
+# Each node announces 127.0.0.1:700x in the slot map, so MOVED redirects
+# point at ports published on this machine: clients run on the host.
+x-node: &node
+  build: ..
+  restart: unless-stopped
+
+x-slots: &slots "127.0.0.1:7001=0-5460,127.0.0.1:7002=5461-10922,127.0.0.1:7003=10923-16383"
+
+services:
+  node1:
+    <<: *node
+    command: ["-addr", "0.0.0.0:7001", "-cluster-self", "127.0.0.1:7001", "-cluster", *slots]
+    ports: ["7001:7001"]
+    volumes: ["node1:/data"]
+  node2:
+    <<: *node
+    command: ["-addr", "0.0.0.0:7002", "-cluster-self", "127.0.0.1:7002", "-cluster", *slots]
+    ports: ["7002:7002"]
+    volumes: ["node2:/data"]
+  node3:
+    <<: *node
+    command: ["-addr", "0.0.0.0:7003", "-cluster-self", "127.0.0.1:7003", "-cluster", *slots]
+    ports: ["7003:7003"]
+    volumes: ["node3:/data"]
+
+volumes:
+  node1:
+  node2:
+  node3:

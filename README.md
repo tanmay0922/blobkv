@@ -1,5 +1,7 @@
 # blobkv
 
+[![CI](https://github.com/tanmay0922/blobkv/actions/workflows/ci.yml/badge.svg)](https://github.com/tanmay0922/blobkv/actions/workflows/ci.yml)
+
 A high-performance blob store that speaks the Redis protocol, built step by step in Go.
 
 Any Redis client (`redis-cli`, go-redis, redis-py, …) can talk to it. The goal is to store
@@ -20,6 +22,21 @@ go build -o blobkv .
 redis-cli -p 6380 SET name tanmay   # OK
 redis-cli -p 6380 GET name          # "tanmay"
 ```
+
+### With Docker
+
+```sh
+docker build -t blobkv .
+docker run -p 6380:6380 -v blobkv-data:/data blobkv
+
+# or a 3-node cluster on ports 7001-7003:
+docker compose -f deploy/docker-compose.yml up -d --build
+redis-cli -c -p 7001 SET foo bar
+```
+
+The image is a static binary on a distroless base (no shell, runs as non-root).
+CI builds it on every push, starts the 3-node cluster, and checks redirects, TTLs, a load
+test through go-redis's cluster client and a restart.
 
 Flags:
 
