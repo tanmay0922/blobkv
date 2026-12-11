@@ -229,6 +229,18 @@ func (w *Writer) ArrayHeader(n int) {
 	w.bw.WriteString("\r\n")
 }
 
+// Command writes a command in the form clients send: an array of bulk
+// strings. Servers use it to send commands to each other (replication).
+func (w *Writer) Command(args ...[]byte) {
+	w.ArrayHeader(len(args))
+	for _, a := range args {
+		w.Bulk(a)
+	}
+}
+
+// Buffered reports how many bytes are waiting to be flushed.
+func (w *Writer) Buffered() int { return w.bw.Buffered() }
+
 // Flush sends everything buffered so far to the client.
 func (w *Writer) Flush() error {
 	return w.bw.Flush()

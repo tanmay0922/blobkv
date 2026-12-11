@@ -31,6 +31,7 @@ func main() {
 	pprofAddr := flag.String("pprof", "", "serve Go profiling endpoints on this address, e.g. 127.0.0.1:6060")
 	clusterSpec := flag.String("cluster", "", "run as one node of a cluster: slot map like 127.0.0.1:7001=0-5460,127.0.0.1:7002=5461-10922,127.0.0.1:7003=10923-16383")
 	clusterSelf := flag.String("cluster-self", "", "this node's address in the slot map (default: -addr)")
+	replicaOf := flag.String("replicaof", "", "start as a read-only replica of this primary (host:port)")
 	memory := flag.Bool("memory", false, "keep data in memory only (lost on exit)")
 	debug := flag.Bool("debug", false, "enable debug logging")
 	flag.Parse()
@@ -91,6 +92,14 @@ func main() {
 		}
 		srv.WithCluster(c)
 		log.Info("cluster mode", "self", self, "slots", fmt.Sprintf("%d-%d", c.Me().Start, c.Me().End), "nodes", len(c.Nodes))
+	}
+
+	if *replicaOf != "" {
+		if err := srv.StartReplica(*replicaOf); err != nil {
+			log.Error("cannot start as a replica", "err", err)
+			os.Exit(1)
+		}
+		log.Info("replica mode", "primary", *replicaOf)
 	}
 
 	// On Ctrl-C or SIGTERM, shut down cleanly: stop accepting, close clients.

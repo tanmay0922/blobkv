@@ -6,9 +6,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tanmay0922/blobkv/internal/cluster"
+	"github.com/tanmay0922/blobkv/internal/repl"
 	"github.com/tanmay0922/blobkv/internal/resp"
 	"github.com/tanmay0922/blobkv/internal/store"
 )
@@ -18,6 +21,11 @@ type Server struct {
 	store   store.Store
 	log     *slog.Logger
 	cluster *cluster.Config // nil when not running as part of a cluster
+
+	replMu         sync.Mutex
+	replica        *repl.Replica // non-nil while this server is a replica
+	replicasServed atomic.Int64  // replicas currently streaming from us
+	stopping       chan struct{} // closed by Close
 
 	mu        sync.Mutex
 	ln        net.Listener
@@ -36,9 +44,10 @@ func (s *Server) WithCluster(c *cluster.Config) *Server {
 
 func New(st store.Store, log *slog.Logger) *Server {
 	return &Server{
-		store: st,
-		log:   log,
-		conns: make(map[net.Conn]struct{}),
+		store:    st,
+		log:      log,
+		conns:    make(map[net.Conn]struct{}),
+		stopping: make(chan struct{}),
 	}
 }
 
@@ -74,6 +83,14 @@ func (s *Server) Serve(ln net.Listener) error {
 // their goroutines to finish. It is safe to call more than once.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		close(s.stopping)
+		s.replMu.Lock()
+		if s.replica != nil {
+			s.replica.Stop()
+			s.replica = nil
+		}
+		s.replMu.Unlock()
+
 		s.mu.Lock()
 		s.closing = true
 		if s.ln != nil {
@@ -123,6 +140,13 @@ func (s *Server) handle(conn net.Conn) {
 			} else if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				s.log.Debug("connection read failed", "remote", conn.RemoteAddr(), "err", err)
 			}
+			return
+		}
+
+		if strings.EqualFold(string(args[0]), repl.SyncCommand) {
+			// A replica is connecting: this connection now streams data
+			// to it until it closes.
+			s.serveReplica(conn, w)
 			return
 		}
 

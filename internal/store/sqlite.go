@@ -78,6 +78,10 @@ type SQLite struct {
 	bytesIn     atomic.Int64 // value bytes received by SET
 	bytesStored atomic.Int64 // value bytes written to disk after compression
 	expired     atomic.Int64 // keys removed by cleanup
+	asyncErrors atomic.Int64 // failed writes nobody was waiting for (replica apply)
+
+	subs   []*subscriber // replication subscribers; only the writer goroutine touches this
+	snapDB *sql.DB       // connections for replication snapshots
 }
 
 // Options configures a SQLite store.
@@ -105,11 +109,13 @@ const (
 type opKind uint8
 
 const (
-	opSet     opKind = iota // SET key value [expiry]
-	opDel                   // DEL key [key ...]
-	opExpire                // EXPIRE key at
-	opPersist               // PERSIST key
-	opCleanup               // remove up to limit expired rows
+	opSet       opKind = iota // SET key value [expiry]
+	opDel                     // DEL key [key ...]
+	opExpire                  // EXPIRE key at
+	opPersist                 // PERSIST key
+	opCleanup                 // remove up to limit expired rows
+	opFlush                   // delete every row (a replica starting a full resync)
+	opSubscribe               // register a replication subscriber (see replication.go)
 )
 
 // writeOp is one write waiting in the queue.
@@ -123,6 +129,9 @@ type writeOp struct {
 	expiresAt int64  // opSet, opExpire: Unix ms, 0 = never
 	keepTTL   bool   // opSet
 	limit     int    // opCleanup
+	async     bool   // nobody waits for the result (replica applying a stream)
+	sub       *subscriber
+	snapshot  *sql.Tx // opSubscribe result: read transaction pinned at the cut
 
 	queued time.Time  // when it entered the queue
 	result int        // DEL: live keys deleted; EXPIRE/PERSIST: 1 if changed; cleanup: rows removed
@@ -321,6 +330,14 @@ func (s *SQLite) open(readers int) error {
 	s.readers.SetMaxOpenConns(readers)
 	s.readers.SetMaxIdleConns(readers)
 	s.readers.SetConnMaxIdleTime(0)
+
+	// Replication snapshots hold a read transaction open for as long as
+	// sending the data takes, so they get their own connections instead of
+	// tying up the reader pool.
+	s.snapDB, err = sql.Open("sqlite", s.path+"?"+readerPragmas)
+	if err != nil {
+		return err
+	}
 
 	if s.checkpointMode == CheckpointBackground {
 		s.checkpointDB, err = sql.Open("sqlite", s.path+"?_pragma=busy_timeout(5000)")
@@ -522,6 +539,9 @@ func (s *SQLite) submit(op *writeOp) error {
 	s.queue <- op // blocks if the queue is full
 	s.closeMu.RUnlock()
 
+	if op.async {
+		return nil
+	}
 	return <-op.done
 }
 
@@ -555,7 +575,27 @@ func (s *SQLite) runWriter() {
 }
 
 // commit runs a batch in one transaction and tells every caller the result.
+// commit runs a batch. Subscribe requests split it: the writes before one
+// commit first, then the subscriber is registered, so it sees every write
+// after that exact point and none before.
 func (s *SQLite) commit(batch []*writeOp) {
+	for len(batch) > 0 {
+		n := 0
+		for n < len(batch) && batch[n].kind != opSubscribe {
+			n++
+		}
+		if n > 0 {
+			s.commitWrites(batch[:n])
+		}
+		if n < len(batch) {
+			s.handleSubscribe(batch[n])
+			n++
+		}
+		batch = batch[n:]
+	}
+}
+
+func (s *SQLite) commitWrites(batch []*writeOp) {
 	s.batches.Add(1)
 	s.writeOps.Add(int64(len(batch)))
 
@@ -568,13 +608,17 @@ func (s *SQLite) commit(batch []*writeOp) {
 	s.commitTimes.add(time.Since(start))
 	for i, op := range batch {
 		if err != nil {
-			op.done <- err // the transaction failed: nothing in it was saved
-		} else {
-			if op.kind == opCleanup && errs[i] == nil {
-				s.expired.Add(int64(op.result))
-			}
-			op.done <- errs[i]
+			errs[i] = err // the transaction failed: nothing in it was saved
+		} else if op.kind == opCleanup && errs[i] == nil {
+			s.expired.Add(int64(op.result))
 		}
+		if op.async && errs[i] != nil {
+			s.asyncErrors.Add(1)
+		}
+		op.done <- errs[i]
+	}
+	if err == nil {
+		s.publish(batch, errs)
 	}
 }
 
@@ -629,6 +673,10 @@ func (s *SQLite) apply(tx *sql.Tx, op *writeOp, now int64) error {
 
 	case opCleanup:
 		return s.exec(tx, s.stmts.cleanup, op, nil, now, op.limit)
+
+	case opFlush:
+		_, err := tx.Exec(`DELETE FROM blobs`)
+		return err
 	}
 	return fmt.Errorf("unknown write kind %d", op.kind)
 }
@@ -704,6 +752,9 @@ func (s *SQLite) Close() error {
 		s.closeMu.Unlock()
 
 		<-s.writerEnd
+		for _, sub := range s.subs {
+			sub.drop()
+		}
 		close(s.stopCheckpoint)
 		<-s.checkpointEnd
 		s.closeErr = s.closeDBs()
@@ -720,7 +771,7 @@ func (s *SQLite) closeDBs() error {
 	}
 	// The writer closes last: closing the last connection checkpoints the
 	// WAL into the main file and deletes it.
-	for _, db := range []*sql.DB{s.checkpointDB, s.readers, s.writer} {
+	for _, db := range []*sql.DB{s.snapDB, s.checkpointDB, s.readers, s.writer} {
 		if db != nil {
 			errs = append(errs, db.Close())
 		}

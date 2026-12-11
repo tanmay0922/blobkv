@@ -52,6 +52,7 @@ Flags:
 | `-cluster` | off | run as one node of a cluster, given the full slot map (see [Cluster mode](#cluster-mode)) |
 | `-cluster-self` | `-addr` | this node's address in the slot map |
 | `-pprof` | off | serve Go CPU/memory profiles, e.g. `127.0.0.1:6060` |
+| `-replicaof` | off | start as a read-only replica of this primary (`host:port`) |
 | `-memory` | off | keep data in memory only (lost on exit) |
 | `-debug` | off | debug logging |
 
@@ -78,6 +79,7 @@ sqlite3 data/shard-000.db "SELECT CAST(key AS TEXT), length(data) FROM blobs"
 | `INFO` | server statistics: batching, compression, expiry, commit/queue latency, WAL |
 | `CLUSTER SLOTS \| NODES \| INFO \| MYID \| KEYSLOT key` | cluster map and slot lookup |
 | `READONLY`, `READWRITE` | `OK` (accepted for cluster clients) |
+| `REPLICAOF host port`, `REPLICAOF NO ONE` | become a replica of a primary / promote a replica to primary (`SLAVEOF` also works) |
 | `QUIT` | `OK`, then closes the connection |
 
 Values are binary-safe: any bytes, up to 64 MiB.
@@ -93,6 +95,7 @@ client ──TCP──▶ resp.Reader ──▶ dispatch ──▶ store.Store �
 |---|---|
 | `internal/resp` | Reads commands and writes replies in RESP, the Redis wire format |
 | `internal/server` | Accepts connections (one goroutine each), runs commands, supports pipelining |
+| `internal/repl` | Primary → replica replication: snapshot, then a stream of writes |
 | `internal/cluster` | Hash slots (CRC16 + hash tags) and the static slot map |
 | `internal/store` | The `Store` interface: `Memory` (a Go map), `SQLite` (one file) and `Sharded` (many files) |
 
@@ -212,7 +215,7 @@ key ─▶ CRC16(key) % 16384 = slot ─▶ node that owns the slot      (which 
 - Multi-key commands (`DEL`, `EXISTS`) need all keys in one slot, else **`CROSSSLOT`**.
 - The slot map is **static**: every node gets the same `-cluster` value, which must cover
   slots 0–16383 exactly once, and nodes refuse to start otherwise. There is no gossip,
-  replication or automatic failover, and moving slots between nodes is not supported
+  automatic failover, and moving slots between nodes is not supported
   (Zerodha's Blobasaur makes the same trade-offs).
 - Tested with go-redis's `ClusterClient` against 3 in-process nodes: 600 keys, each found on
   exactly the node that owns its slot (201 / 197 / 202 per node).
@@ -220,6 +223,50 @@ key ─▶ CRC16(key) % 16384 = slot ─▶ node that owns the slot      (which 
 On one laptop, 3 nodes share the same CPU, so throughput matches a single node (13.2k SET/s
 plus 13.4k GET/s in the 50/50 test, writes split 11,717 / 11,685 / 11,664). The point of the
 cluster is more machines: each node added brings its own CPU, disk and memory.
+
+### Replication
+
+A replica keeps a full copy of a primary and serves reads; if the primary's machine dies,
+`REPLICAOF NO ONE` promotes the replica and clients switch to it.
+
+```sh
+./blobkv -addr 127.0.0.1:6380 -data primary
+./blobkv -addr 127.0.0.1:6381 -data replica -replicaof 127.0.0.1:6380
+redis-cli -p 6381 INFO replication   # role:slave, master_link_status:up
+```
+
+How it works, like Redis's own replication:
+
+1. The replica connects and sends `REPLSYNC`. The primary sends a **snapshot of every key**,
+   then **streams every later write**, as ordinary RESP commands over the same connection.
+2. **No gap and no duplicate between the two.** The cut is taken inside each shard's writer
+   goroutine, between two batches: it opens a SQLite read transaction there (which keeps
+   seeing exactly that state while writes go on) and from the next batch on forwards every
+   commit to the replica. The snapshot is then read at leisure without blocking writes.
+3. **Values travel as stored**, usually zstd-compressed: ~5× fewer bytes on the network,
+   and the replica never compresses anything.
+4. **A slow replica never slows the primary.** Writes wait for replicas in a buffer
+   (256 MiB); a replica further behind is disconnected and resyncs. The primary's writer
+   never blocks on the network.
+5. **Replicas are read-only** (`READONLY` error, as in Redis), expire keys on their own, and
+   reconnect by themselves after a network or primary failure; every reconnection is a full
+   resync.
+
+Trade-offs, stated plainly: replication is **asynchronous** (the primary acknowledges a
+write before replicas have it, so a crashed primary can lose its last writes), there is no
+partial resync from a backlog, replicas cannot have replicas, and failover is manual.
+
+Tested by a consistency test that runs 8 writers (SET, SET with TTL, KEEPTTL, DEL, EXPIRE,
+PERSIST) while a replica subscribes mid-stream, then compares every key's value and expiry
+(passes 10/10 runs at ~25k writes each), plus end-to-end tests over TCP with go-redis
+(snapshot, live writes, READONLY, promotion, resync after a primary restart).
+
+Measured on the laptop (64 KB values, 32 clients, SET only): a replica synced 15,483 keys
+(≈1 GB of data) in **343 ms**, then applied 30,000 live writes with 0 errors; all 20,000
+values matched byte for byte. The primary ran at 20.5k SET/s alone and 15.2k with a replica
+process on the **same machine**; with a replica that only discards the stream it ran at
+~20.7k, so nearly all of that drop is the replica competing for the laptop's CPU and disk,
+not the cost of replication on the primary.
 
 ### Storage (SQLite, per shard)
 
@@ -243,6 +290,7 @@ cluster is more machines: each node added brings its own CPU, disk and memory.
 - [x] **6. Expiry**: `SET … EX`, `TTL`, chunked background cleanup
 - [x] **7. Benchmarks**: every step compared, charts, p99 investigation (checkpoints, GC, CPU profile)
 - [x] **8. Cluster mode**: hash slots, hash tags, `MOVED`/`CROSSSLOT`, `CLUSTER SLOTS`; works with standard cluster clients
+- [x] **9. Replication**: snapshot + write stream with a consistent cut, read-only replicas, manual failover
 
 ## Benchmarks
 

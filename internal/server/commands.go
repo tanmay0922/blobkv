@@ -20,6 +20,8 @@ type command struct {
 	run   func(s *Server, w *resp.Writer, args [][]byte)
 	// keys says which arguments are keys, for cluster routing.
 	keys keySpec
+	// write marks commands that change data; replicas refuse them.
+	write bool
 }
 
 // keySpec: arguments first..last are keys (last -1 = through the end);
@@ -33,29 +35,31 @@ var (
 )
 
 var commands = map[string]command{
-	"PING":    {-1, cmdPing, noKeys},
-	"ECHO":    {2, cmdEcho, noKeys},
-	"SET":     {-3, cmdSet, firstKey},
-	"SETEX":   {4, cmdSetEx(1000), firstKey},
-	"PSETEX":  {4, cmdSetEx(1), firstKey},
-	"GET":     {2, cmdGet, firstKey},
-	"DEL":     {-2, cmdDel, allKeys},
-	"EXISTS":  {-2, cmdExists, allKeys},
-	"EXPIRE":  {-3, cmdExpire(1000, false), firstKey},
-	"PEXPIRE": {-3, cmdExpire(1, false), firstKey},
+	"PING":    {-1, cmdPing, noKeys, false},
+	"ECHO":    {2, cmdEcho, noKeys, false},
+	"SET":     {-3, cmdSet, firstKey, true},
+	"SETEX":   {4, cmdSetEx(1000), firstKey, true},
+	"PSETEX":  {4, cmdSetEx(1), firstKey, true},
+	"GET":     {2, cmdGet, firstKey, false},
+	"DEL":     {-2, cmdDel, allKeys, true},
+	"EXISTS":  {-2, cmdExists, allKeys, false},
+	"EXPIRE":  {-3, cmdExpire(1000, false), firstKey, true},
+	"PEXPIRE": {-3, cmdExpire(1, false), firstKey, true},
 	// EXPIREAT/PEXPIREAT take an absolute Unix time instead of a duration.
-	"EXPIREAT":  {-3, cmdExpire(1000, true), firstKey},
-	"PEXPIREAT": {-3, cmdExpire(1, true), firstKey},
-	"TTL":       {2, cmdTTL(1000), firstKey},
-	"PTTL":      {2, cmdTTL(1), firstKey},
-	"PERSIST":   {2, cmdPersist, firstKey},
-	"COMMAND":   {-1, cmdCommand, noKeys},
-	"INFO":      {-1, cmdInfo, noKeys},
-	"CLUSTER":   {-2, cmdCluster, noKeys},
+	"EXPIREAT":  {-3, cmdExpire(1000, true), firstKey, true},
+	"PEXPIREAT": {-3, cmdExpire(1, true), firstKey, true},
+	"TTL":       {2, cmdTTL(1000), firstKey, false},
+	"PTTL":      {2, cmdTTL(1), firstKey, false},
+	"PERSIST":   {2, cmdPersist, firstKey, true},
+	"COMMAND":   {-1, cmdCommand, noKeys, false},
+	"INFO":      {-1, cmdInfo, noKeys, false},
+	"CLUSTER":   {-2, cmdCluster, noKeys, false},
 	// Cluster clients send these to choose replica reads; with no
 	// replicas they change nothing.
-	"READONLY":  {1, cmdOK, noKeys},
-	"READWRITE": {1, cmdOK, noKeys},
+	"READONLY":  {1, cmdOK, noKeys, false},
+	"READWRITE": {1, cmdOK, noKeys, false},
+	"REPLICAOF": {3, cmdReplicaOf, noKeys, false},
+	"SLAVEOF":   {3, cmdReplicaOf, noKeys, false}, // Redis's older name
 }
 
 // dispatch looks up and runs one command. It returns true when the client
@@ -75,6 +79,10 @@ func (s *Server) dispatch(w *resp.Writer, args [][]byte) (quit bool) {
 	}
 	if (cmd.arity > 0 && len(args) != cmd.arity) || (cmd.arity < 0 && len(args) < -cmd.arity) {
 		w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", strings.ToLower(name)))
+		return false
+	}
+	if cmd.write && s.isReplica() {
+		w.Error("READONLY You can't write against a read only replica.")
 		return false
 	}
 	if s.cluster != nil && cmd.keys.first > 0 && !s.routeHere(w, args, cmd.keys) {
@@ -314,6 +322,7 @@ func cmdInfo(s *Server, w *resp.Writer, args [][]byte) {
 	var b strings.Builder
 	b.WriteString("# Server\r\nserver:blobkv\r\n")
 	fmt.Fprintf(&b, "\r\n# Cluster\r\ncluster_enabled:%d\r\n", boolInt(s.cluster != nil))
+	s.writeReplicationInfo(&b)
 	if st, ok := s.store.(store.Statser); ok {
 		stats := st.Stats()
 		avgBatch, ratio := 0.0, 0.0
